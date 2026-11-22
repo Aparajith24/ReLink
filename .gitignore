@@ -1,0 +1,20 @@
+# Node / Bun
+node_modules/
+dist/
+*.log
+
+# Maven / Java build artifacts
+java-service/target/
+target/
+*.class
+*.jar
+hs_err_pid*
+
+# OS / Editor
+.DS_Store
+.idea/
+*.iml
+
+# Local documentation & generated reports
+docs/
+.vscode/

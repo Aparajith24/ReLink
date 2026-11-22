@@ -1,0 +1,13 @@
+{
+  "name": "maven-upgrade-verifier",
+  "version": "0.1.0",
+  "description": "Autonomous dependency-upgrade verification agent for Java/Maven services",
+  "type": "module",
+  "scripts": {
+    "verify": "bun run src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
