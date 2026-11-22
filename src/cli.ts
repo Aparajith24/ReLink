@@ -1,127 +1,228 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
-  EnvironmentExecutionResult,
+  GitRefExecutionResult,
   JavaUpgradeVerificationEngine,
 } from "./verification-engine.js";
 import { UpgradeImpactReport } from "./maven-adapter.js";
-
-const JAVA_PROJECT_DIR = path.resolve("java-service");
 const REPORT_OUTPUT_PATH = path.resolve("docs/JAVA_UPGRADE_VERIFICATION_REPORT.md");
+
+function parseArgs(argv: string[]) {
+  const args: Record<string, string> = {
+    project: "java-service",
+    base: "main",
+    candidate: "snyk/upgrade-snakeyaml-2.2",
+    remediated: "fix/upgrade-jackson-yaml-2.15.4",
+  };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i].startsWith("--") && argv[i + 1]) {
+      args[argv[i].slice(2)] = argv[i + 1];
+      i++;
+    }
+  }
+  return args;
+}
 
 function renderReport(
   impact: UpgradeImpactReport,
-  baseline: EnvironmentExecutionResult,
-  candidate: EnvironmentExecutionResult,
-  remediated: EnvironmentExecutionResult
+  baseline: GitRefExecutionResult,
+  candidate: GitRefExecutionResult,
+  remediated?: GitRefExecutionResult
 ): string {
   const lines: string[] = [];
-  lines.push("# Java/Maven Dependency-Upgrade Verification Report");
+  lines.push("# Git Baseline-vs-Candidate Java/Maven Upgrade Verification Report");
   lines.push(
-    "**Trigger:** Snyk Security PR — Upgrade transitive `org.yaml:snakeyaml` (`1.31 -> 2.2`) to remediate `CVE-2022-1471` (CVSS 9.8)"
+    `- **Baseline Ref:** \`${baseline.gitRef}\` (\`${baseline.commitSha}\`)`
   );
+  lines.push(
+    `- **Candidate Ref:** \`${candidate.gitRef}\` (\`${candidate.commitSha}\`)`
+  );
+  if (remediated) {
+    lines.push(
+      `- **Remediated Ref:** \`${remediated.gitRef}\` (\`${remediated.commitSha}\`)`
+    );
+  }
   lines.push("");
 
-  // Section 1: Dependency & Change Impact Intelligence
-  lines.push("## 1. Dependency & Bytecode Change-Impact Analysis (`mvn dependency:tree` + `javap`)");
-  lines.push(`- **Flagged Dependency:** \`${impact.upgradedArtifact}\` (\`${impact.oldVersion} -> ${impact.newVersion}\`)`);
-  lines.push(`- **Dependency Type:** ${impact.isTransitive ? "Transitive" : "Direct"} (pulled in by direct parent \`${impact.parentDirectArtifact}\`)`);
-
-  for (const m of impact.affectedAppMethods) {
-    lines.push(
-      `- **Affected Application Path:** \`${m.className}.${m.methodName}()\` → exposed at \`${m.httpEndpoint}\` (Covered by existing JUnit tests: **${m.coveredByExistingUnitTests ? "Yes" : "No — 0% unit test coverage"}**)`
-    );
+  // Section 1: Dependency Diff & Bytecode Linkage Analysis
+  lines.push("## 1. Dependency Diff & Bytecode Linkage Analysis (`mvn dependency:tree` + `javap`)");
+  if (impact.changes.length === 0) {
+    lines.push("- No Maven dependency version changes detected between Baseline and Candidate.");
+  } else {
+    for (const c of impact.changes) {
+      lines.push(
+        `- **Changed Artifact:** \`${c.groupId}:${c.artifactId}\` (\`${c.oldVersion} -> ${c.newVersion}\`) — **${
+          c.isTransitive ? `Transitive (via ${c.parentDirectArtifact})` : "Direct"
+        }**`
+      );
+    }
   }
 
   if (impact.bytecodeLinkageIssues.length > 0) {
     for (const issue of impact.bytecodeLinkageIssues) {
       lines.push(
-        `- **Static Bytecode Linkage Alert (\`javap -c\`):** \`${issue.callerJar}\` (\`${issue.callerClass}\`) invokes \`${issue.missingMethodDescriptor}\`, which **no longer exists** in \`${issue.targetJar}\`! Available constructors in \`${issue.targetJar}\`: \`${issue.availableConstructorsInTarget.join(", ")}\`.`
+        `- **Bytecode Linkage Breakage (\`javap -c\`):** \`${issue.callerJar}\` (\`${issue.callerClass}\`) invokes \`${issue.missingMethodDescriptor}\`, which does not exist in \`${issue.targetJar}\` (available: \`${issue.availableSignaturesInTarget.join(", ")}\`).`
       );
     }
+  } else {
+    lines.push("- **Bytecode Linkage Check:** 0 broken method descriptors detected.");
   }
   lines.push("");
 
-  // Section 2: Baseline vs Candidate Runtime Comparison Table
-  lines.push("## 2. Baseline vs. Candidate Runtime Verification Matrix");
-  lines.push(
-    "| Verification Check | Baseline (`snakeyaml:1.31`) | Snyk Transitive Bump (`snakeyaml:2.2`) | Remediated Candidate (`jackson-dataformat-yaml:2.15.4` + `snakeyaml:2.2`) |"
-  );
-  lines.push("| :--- | :---: | :---: | :---: |");
+  // Section 2: Runtime Verification Matrix
+  lines.push("## 2. Baseline vs. Candidate Runtime Execution Matrix");
+  const headerCols = [
+    "Verification Check",
+    `Baseline (\`${baseline.gitRef}@${baseline.commitSha}\`)`,
+    `Candidate (\`${candidate.gitRef}@${candidate.commitSha}\`)`,
+  ];
+  const alignCols = [":---", ":---:", ":---:"];
+  if (remediated) {
+    headerCols.push(`Remediated (\`${remediated.gitRef}@${remediated.commitSha}\`)`);
+    alignCols.push(":---:");
+  }
 
-  lines.push(
-    `| \`mvn test-compile & JUnit Surefire\` | ${baseline.mavenCompileAndUnitTestPassed ? "PASS (Green Build)" : "FAIL"} | ${candidate.mavenCompileAndUnitTestPassed ? "PASS (Fake-Green Build!)" : "FAIL"} | ${remediated.mavenCompileAndUnitTestPassed ? "PASS (Green Build)" : "FAIL"} |`
-  );
+  lines.push(`| ${headerCols.join(" | ")} |`);
+  lines.push(`| ${alignCols.join(" | ")} |`);
+
+  const mvnRow = [
+    "`mvn test` (Compile & Unit Tests)",
+    baseline.mavenCompileAndUnitTestPassed ? "PASS" : "**FAIL**",
+    candidate.mavenCompileAndUnitTestPassed ? "PASS" : "**FAIL**",
+  ];
+  if (remediated) {
+    mvnRow.push(remediated.mavenCompileAndUnitTestPassed ? "PASS" : "**FAIL**");
+  }
+  lines.push(`| ${mvnRow.join(" | ")} |`);
 
   for (let i = 0; i < baseline.httpFlowResults.length; i++) {
     const b = baseline.httpFlowResults[i];
     const c = candidate.httpFlowResults[i];
-    const r = remediated.httpFlowResults[i];
-
-    const bBadge = b.passed ? `PASS (HTTP ${b.httpStatus})` : `**FAIL (HTTP ${b.httpStatus})**`;
-    const cBadge = c.passed
-      ? `PASS (HTTP ${c.httpStatus})`
-      : `**FAIL (HTTP ${c.httpStatus} ${c.errorType?.split(".").pop()})**`;
-    const rBadge = r.passed ? `PASS (HTTP ${r.httpStatus})` : `**FAIL (HTTP ${r.httpStatus})**`;
-
-    lines.push(`| **${b.flowName}** (\`${b.endpoint}\`) | ${bBadge} | ${cBadge} | ${rBadge} |`);
+    const row = [
+      `**${b.flowName}** (\`${b.endpoint}\`)`,
+      b.passed ? `PASS (HTTP ${b.httpStatus})` : `**FAIL (HTTP ${b.httpStatus})**`,
+      c.passed
+        ? `PASS (HTTP ${c.httpStatus})`
+        : `**FAIL (HTTP ${c.httpStatus} ${c.errorType?.split(".").pop() ?? ""})**`,
+    ];
+    if (remediated) {
+      const r = remediated.httpFlowResults[i];
+      row.push(r.passed ? `PASS (HTTP ${r.httpStatus})` : `**FAIL (HTTP ${r.httpStatus})**`);
+    }
+    lines.push(`| ${row.join(" | ")} |`);
   }
   lines.push("");
 
-  // Section 3: Runtime Failure Evidence Caught on Candidate
-  const failedFlows = candidate.httpFlowResults.filter((f) => !f.passed);
-  if (failedFlows.length > 0) {
-    lines.push("## 3. Runtime Regression Caught Before Merge (Missed by `mvn test`)");
-    for (const f of failedFlows) {
-      lines.push(`- **Broken Flow:** **${f.flowName}** (\`${f.endpoint}\`) returned \`HTTP ${f.httpStatus}\``);
-      lines.push(`- **JVM Runtime Exception:** \`${f.errorMessage}\``);
-      lines.push(
-        `- **Why \`mvn test\` Missed It:** \`javac\` only checks \`InvoiceServer.java\` against direct dependency \`jackson-dataformat-yaml:2.13.4\`, and existing \`InvoiceUnitTest\` only exercises JSON creation. The binary linkage failure inside \`YAMLParser.<init>\` only triggers when \`POST /api/invoices/export-yaml\` executes at runtime.`
-      );
+  // Section 3: Runtime Failure Evidence
+  const candidateFailures = candidate.httpFlowResults.filter((f) => !f.passed);
+  if (candidateFailures.length > 0) {
+    lines.push("## 3. Runtime Regression Evidence Caught on Candidate Ref");
+    for (const f of candidateFailures) {
+      lines.push(`- **Failing Check:** **${f.flowName}** (\`${f.endpoint}\`) → \`HTTP ${f.httpStatus}\``);
+      if (f.errorMessage) {
+        lines.push(`- **JVM Exception Stack Trace:** \`${f.errorMessage}\``);
+      }
     }
-    lines.push("");
   }
-
-  // Section 4: AI Diagnosis & Verified POM Remediation
-  lines.push("## 4. Automated Diagnosis & Verified Remediation");
-  lines.push(
-    "- **Diagnosis:** Upgrading transitive `org.yaml:snakeyaml` from `1.31` to `2.2` breaks binary compatibility with `com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.13.4` because SnakeYAML 2.0 removed the 1-arg `ParserImpl(StreamReader)` constructor in favor of `ParserImpl(StreamReader, LoaderOptions)`."
-  );
-  lines.push(
-    "- **Minimal Fix Applied:** Upgraded parent direct dependency `com.fasterxml.jackson.dataformat:jackson-dataformat-yaml` from `2.13.4` to `2.15.4` (compiled against SnakeYAML 2.x `LoaderOptions`)."
-  );
-  lines.push(
-    "- **Re-Verification Verdict:** **READY FOR HUMAN REVIEW** — `org.yaml:snakeyaml:2.2` resolved in dependency tree, 0 `javap` bytecode linkage errors, `mvn test` passed, and all 3 live HTTP endpoints (`GET /health`, `POST /api/invoices`, `POST /api/invoices/export-yaml`) returned `HTTP 200`."
-  );
 
   return lines.join("\n");
 }
 
+function gitRefExists(repoDir: string, ref: string): boolean {
+  try {
+    execFileSync("git", ["rev-parse", "--verify", ref], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createEphemeralDemoGitRepo(sourceProjectDir: string): string {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "maven-demo-repo-"));
+  const destProject = path.join(tmpRepo, "java-service");
+  fs.cpSync(sourceProjectDir, destProject, {
+    recursive: true,
+    filter: (src) => !src.includes(`${path.sep}target`),
+  });
+
+  const git = (...gitArgs: string[]) =>
+    execFileSync("git", gitArgs, { cwd: tmpRepo, stdio: "pipe" });
+
+  git("init", "-b", "main");
+  git("config", "user.name", "Demo");
+  git("config", "user.email", "demo@example.com");
+  git("add", ".");
+  git("commit", "-m", "Baseline: jackson-dataformat-yaml 2.13.4");
+
+  // Branch 2: snyk/upgrade-snakeyaml-2.2
+  git("checkout", "-b", "snyk/upgrade-snakeyaml-2.2");
+  const pomPath = path.join(destProject, "pom.xml");
+  const basePom = fs.readFileSync(pomPath, "utf8");
+  const snykPom = basePom.replace(
+    "</properties>",
+    `</properties>\n\n    <dependencyManagement>\n        <dependencies>\n            <dependency>\n                <groupId>org.yaml</groupId>\n                <artifactId>snakeyaml</artifactId>\n                <version>2.2</version>\n            </dependency>\n        </dependencies>\n    </dependencyManagement>`
+  );
+  fs.writeFileSync(pomPath, snykPom, "utf8");
+  git("commit", "-am", "fix(snyk): override transitive org.yaml:snakeyaml to 2.2");
+
+  // Branch 3: fix/upgrade-jackson-yaml-2.15.4
+  git("checkout", "-b", "fix/upgrade-jackson-yaml-2.15.4");
+  const fixedPom = snykPom.replace(
+    "<jackson.yaml.version>2.13.4</jackson.yaml.version>",
+    "<jackson.yaml.version>2.15.4</jackson.yaml.version>"
+  );
+  fs.writeFileSync(pomPath, fixedPom, "utf8");
+  git("commit", "-am", "fix(deps): upgrade parent jackson-dataformat-yaml to 2.15.4");
+  git("checkout", "main");
+
+  return tmpRepo;
+}
+
 async function main() {
-  const engine = new JavaUpgradeVerificationEngine(JAVA_PROJECT_DIR);
+  const args = parseArgs(process.argv.slice(2));
+  const useOuterRepo =
+    gitRefExists(process.cwd(), args.base) &&
+    gitRefExists(process.cwd(), args.candidate);
 
-  console.log("1. Running Baseline Environment (jackson-dataformat-yaml:2.13.4 + transitive snakeyaml:1.31)...");
-  const baseline = await engine.executeEnvironment("baseline", 18081);
+  const targetRepoRoot = useOuterRepo
+    ? process.cwd()
+    : createEphemeralDemoGitRepo(path.resolve(args.project));
 
-  console.log("2. Running Candidate Environment (Snyk transitive override: org.yaml:snakeyaml -> 2.2)...");
-  const candidate = await engine.executeEnvironment("snyk-candidate", 18082);
+  try {
+    const engine = new JavaUpgradeVerificationEngine(targetRepoRoot, args.project);
 
-  console.log("3. Running Bytecode Linkage & Change-Impact Engine (mvn dependency:tree + javap -c)...");
-  const impact = engine.computeUpgradeImpact(baseline, candidate);
+    console.log(`1. Verifying Baseline Git ref [${args.base}] in isolated git worktree...`);
+    const baseline = await engine.executeGitRef(args.base, 18081);
 
-  console.log("4. Running Remediated Candidate (upgrading parent jackson-dataformat-yaml -> 2.15.4 + snakeyaml:2.2)...");
-  const remediated = await engine.executeEnvironment("remediated", 18083);
+    console.log(`2. Verifying Candidate Git ref [${args.candidate}] in isolated git worktree...`);
+    const candidate = await engine.executeGitRef(args.candidate, 18082);
 
-  // Reset pom.xml back to snyk-candidate so developer can inspect the broken Snyk PR state or re-run
-  engine.writePomForMode("snyk-candidate");
+    console.log("3. Diffing Maven dependency trees & scanning JAR bytecode linkage (jar tf + javap)...");
+    const impact = engine.computeUpgradeImpact(baseline, candidate);
 
-  const report = renderReport(impact, baseline, candidate, remediated);
-  fs.mkdirSync(path.dirname(REPORT_OUTPUT_PATH), { recursive: true });
-  fs.writeFileSync(REPORT_OUTPUT_PATH, report, "utf8");
+    let remediated: GitRefExecutionResult | undefined;
+    if (args.remediated && gitRefExists(targetRepoRoot, args.remediated)) {
+      console.log(`4. Verifying Remediated Git ref [${args.remediated}] in isolated git worktree...`);
+      remediated = await engine.executeGitRef(args.remediated, 18083);
+    }
 
-  console.log("\n" + "=".repeat(92));
-  console.log(report);
-  console.log("=".repeat(92));
+    const report = renderReport(impact, baseline, candidate, remediated);
+    fs.mkdirSync(path.dirname(REPORT_OUTPUT_PATH), { recursive: true });
+    fs.writeFileSync(REPORT_OUTPUT_PATH, report, "utf8");
+
+    console.log("\n" + "=".repeat(92));
+    console.log(report);
+    console.log("=".repeat(92));
+  } finally {
+    if (!useOuterRepo) {
+      fs.rmSync(targetRepoRoot, { recursive: true, force: true });
+    }
+  }
 }
 
 main().catch((err) => {

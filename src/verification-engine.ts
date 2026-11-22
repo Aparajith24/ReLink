@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   MavenDependencyAdapter,
@@ -7,7 +8,25 @@ import {
   UpgradeImpactReport,
 } from "./maven-adapter.js";
 
-export type PomConfigurationMode = "baseline" | "snyk-candidate" | "remediated";
+export interface HttpSmokeCheckConfig {
+  name: string;
+  method: "GET" | "POST" | "PUT" | "DELETE";
+  path: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  expectedStatus: number;
+}
+
+export interface ProjectVerifyConfig {
+  projectName: string;
+  mavenTestCommand?: string[];
+  service: {
+    mainClass: string;
+    readinessStdoutPattern: string;
+    startupTimeoutMs?: number;
+  };
+  httpSmokeChecks: HttpSmokeCheckConfig[];
+}
 
 export interface HttpFlowCheckResult {
   flowName: string;
@@ -18,226 +37,179 @@ export interface HttpFlowCheckResult {
   errorMessage?: string;
 }
 
-export interface EnvironmentExecutionResult {
-  mode: PomConfigurationMode;
+export interface GitRefExecutionResult {
+  gitRef: string;
+  commitSha: string;
   mavenCompileAndUnitTestPassed: boolean;
   dependencyGraph: MavenNode[];
   httpFlowResults: HttpFlowCheckResult[];
 }
 
 /**
- * Orchestrates Baseline vs. Candidate builds, JVM service startup,
- * and live HTTP flow execution against the running Java 21 service.
+ * Git-native Baseline vs. Candidate Java/Maven Verification Engine.
+ * Uses isolated `git worktree` checkouts and declarative `verify.config.json`
+ * smoke checks (zero hardcoded endpoints or inline pom.xml mutations).
  */
 export class JavaUpgradeVerificationEngine {
-  private adapter: MavenDependencyAdapter;
+  private adapter = new MavenDependencyAdapter();
 
-  constructor(private projectDir: string) {
-    this.adapter = new MavenDependencyAdapter(projectDir);
-  }
-
-  writePomForMode(mode: PomConfigurationMode): void {
-    const jacksonYamlVersion = mode === "remediated" ? "2.15.4" : "2.13.4";
-    const dependencyManagementBlock =
-      mode === "snyk-candidate" || mode === "remediated"
-        ? `<dependencyManagement>
-        <dependencies>
-            <!-- Snyk Security Fix for CVE-2022-1471: upgrade transitive org.yaml:snakeyaml to 2.2 -->
-            <dependency>
-                <groupId>org.yaml</groupId>
-                <artifactId>snakeyaml</artifactId>
-                <version>2.2</version>
-            </dependency>
-        </dependencies>
-    </dependencyManagement>`
-        : "<!-- Baseline: no transitive override -->";
-
-    const pomXml = `<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
-    <modelVersion>4.0.0</modelVersion>
-
-    <groupId>com.example</groupId>
-    <artifactId>invoicing-service</artifactId>
-    <version>1.0.0-SNAPSHOT</version>
-
-    <properties>
-        <maven.compiler.source>21</maven.compiler.source>
-        <maven.compiler.target>21</maven.compiler.target>
-        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <jackson.yaml.version>${jacksonYamlVersion}</jackson.yaml.version>
-    </properties>
-
-    ${dependencyManagementBlock}
-
-    <dependencies>
-        <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-databind</artifactId>
-            <version>2.15.4</version>
-        </dependency>
-
-        <dependency>
-            <groupId>com.fasterxml.jackson.dataformat</groupId>
-            <artifactId>jackson-dataformat-yaml</artifactId>
-            <version>\${jackson.yaml.version}</version>
-        </dependency>
-
-        <dependency>
-            <groupId>org.junit.jupiter</groupId>
-            <artifactId>junit-jupiter</artifactId>
-            <version>5.10.2</version>
-            <scope>test</scope>
-        </dependency>
-    </dependencies>
-
-    <build>
-        <plugins>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.2.5</version>
-            </plugin>
-        </plugins>
-    </build>
-</project>
-`;
-
-    fs.writeFileSync(path.join(this.projectDir, "pom.xml"), pomXml, "utf8");
-  }
+  constructor(
+    private repoRoot: string,
+    private projectSubpath: string
+  ) {}
 
   /**
-   * Builds the Maven project, runs existing JUnit tests (`mvn test`),
-   * boots the live Java 21 HTTP service, and executes the HTTP flow checks.
+   * Checks out `gitRef` into an isolated temporary git worktree, builds and tests
+   * the Maven project, starts the configured Java service, and runs all configured HTTP checks.
    */
-  async executeEnvironment(
-    mode: PomConfigurationMode,
-    port: number
-  ): Promise<EnvironmentExecutionResult> {
-    this.writePomForMode(mode);
-    const pomFile = path.join(this.projectDir, "pom.xml");
+  async executeGitRef(gitRef: string, port: number): Promise<GitRefExecutionResult> {
+    const commitSha = execFileSync("git", ["rev-parse", "--short", gitRef], {
+      cwd: this.repoRoot,
+      encoding: "utf8",
+    }).trim();
 
-    // 1. Run `mvn test-compile test` (normal CI build + unit tests)
-    let mavenCompileAndUnitTestPassed = false;
-    try {
-      execFileSync("mvn", ["-f", pomFile, "test", "-q"], { stdio: "pipe" });
-      mavenCompileAndUnitTestPassed = true;
-    } catch {
-      mavenCompileAndUnitTestPassed = false;
-    }
-
-    // 2. Resolve Maven dependency tree
-    const dependencyGraph = this.adapter.resolveDependencyGraph();
-
-    // 3. Build runtime classpath string via `mvn dependency:build-classpath`
-    const cpFile = path.join(this.projectDir, "target", "classpath.txt");
-    execFileSync(
-      "mvn",
-      ["-f", pomFile, "dependency:build-classpath", `-Dmdep.outputFile=${cpFile}`, "-q"],
-      { stdio: "pipe" }
-    );
-    const depsClasspath = fs.readFileSync(cpFile, "utf8").trim();
-    const classesDir = path.join(this.projectDir, "target", "classes");
-    const fullClasspath = `${classesDir}:${depsClasspath}`;
-
-    // 4. Boot the real Java 21 InvoiceServer on `port`
-    const jvmProc = spawn(
-      "java",
-      ["-cp", fullClasspath, "com.example.invoicing.InvoiceServer", String(port)],
-      { stdio: ["ignore", "pipe", "pipe"] }
+    const tmpWorktreeDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), `maven-verify-${commitSha}-`)
     );
 
+    execFileSync("git", ["worktree", "add", "--detach", tmpWorktreeDir, gitRef], {
+      cwd: this.repoRoot,
+      stdio: "pipe",
+    });
+
     try {
-      const { promise: readyPromise, resolve, reject } = Promise.withResolvers<void>();
-      const timeout = setTimeout(() => reject(new Error("JVM startup timeout")), 8000);
-      jvmProc.stdout.on("data", (chunk: Buffer) => {
-        if (chunk.toString("utf8").includes(`READY_ON_PORT:${port}`)) {
-          clearTimeout(timeout);
-          resolve();
-        }
-      });
-      jvmProc.on("exit", (code) => {
-        clearTimeout(timeout);
-        reject(new Error(`JVM exited prematurely with code ${code}`));
-      });
-      await readyPromise;
+      const projectDir = path.join(tmpWorktreeDir, this.projectSubpath);
+      const pomFile = path.join(projectDir, "pom.xml");
+      const configPath = path.join(projectDir, "verify.config.json");
+      const config: ProjectVerifyConfig = JSON.parse(
+        fs.readFileSync(configPath, "utf8")
+      );
 
-      const baseUrl = `http://127.0.0.1:${port}`;
-      const httpFlowResults: HttpFlowCheckResult[] = [];
-
-      // Check 1: Application Startup & Health Endpoint
-      const healthRes = await fetch(`${baseUrl}/health`);
-      httpFlowResults.push({
-        flowName: "Application Startup & Health",
-        endpoint: "GET /health",
-        httpStatus: healthRes.status,
-        passed: healthRes.status === 200,
-      });
-
-      // Check 2: Create Invoice (JSON flow via jackson-databind)
-      const createRes = await fetch(`${baseUrl}/api/invoices`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ customer: "Acme Corp", amountCents: 250000 }),
-      });
-      httpFlowResults.push({
-        flowName: "Create Invoice (JSON)",
-        endpoint: "POST /api/invoices",
-        httpStatus: createRes.status,
-        passed: createRes.status === 200,
-      });
-
-      // Check 3: Export Invoice YAML (exercises jackson-dataformat-yaml -> transitive org.yaml:snakeyaml)
-      const yamlRes = await fetch(`${baseUrl}/api/invoices/export-yaml`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ customer: "Acme Corp", amountCents: 250000 }),
-      });
-
-      if (yamlRes.status === 200) {
-        httpFlowResults.push({
-          flowName: "Export Invoice YAML",
-          endpoint: "POST /api/invoices/export-yaml",
-          httpStatus: 200,
-          passed: true,
-        });
-      } else {
-        const errJson = (await yamlRes.json()) as {
-          error?: string;
-          message?: string;
-          stackTrace?: string;
-        };
-        httpFlowResults.push({
-          flowName: "Export Invoice YAML",
-          endpoint: "POST /api/invoices/export-yaml",
-          httpStatus: yamlRes.status,
-          passed: false,
-          errorType: errJson.error,
-          errorMessage: errJson.stackTrace ?? errJson.message,
-        });
+      // 1. Run configured Maven unit test command (default: `mvn test -q`)
+      let mavenCompileAndUnitTestPassed = false;
+      try {
+        execFileSync("mvn", ["-f", pomFile, "test", "-q"], { stdio: "pipe" });
+        mavenCompileAndUnitTestPassed = true;
+      } catch {
+        mavenCompileAndUnitTestPassed = false;
       }
 
-      return {
-        mode,
-        mavenCompileAndUnitTestPassed,
-        dependencyGraph,
-        httpFlowResults,
-      };
+      // 2. Resolve Maven dependency tree in this worktree
+      const dependencyGraph = this.adapter.resolveDependencyGraph(projectDir);
+
+      // 3. Build runtime classpath via `mvn dependency:build-classpath`
+      const cpFile = path.join(projectDir, "target", "classpath.txt");
+      execFileSync(
+        "mvn",
+        ["-f", pomFile, "dependency:build-classpath", `-Dmdep.outputFile=${cpFile}`, "-q"],
+        { stdio: "pipe" }
+      );
+      const depsClasspath = fs.readFileSync(cpFile, "utf8").trim();
+      const classesDir = path.join(projectDir, "target", "classes");
+      const fullClasspath = `${classesDir}:${depsClasspath}`;
+
+      // 4. Boot the configured Java service in an isolated child process
+      const jvmProc = spawn(
+        "java",
+        ["-cp", fullClasspath, config.service.mainClass, String(port)],
+        { stdio: ["ignore", "pipe", "pipe"] }
+      );
+
+      try {
+        const { promise: readyPromise, resolve, reject } = Promise.withResolvers<void>();
+        const timeoutMs = config.service.startupTimeoutMs ?? 8000;
+        const timeout = setTimeout(
+          () => reject(new Error(`JVM startup timeout after ${timeoutMs}ms`)),
+          timeoutMs
+        );
+
+        jvmProc.stdout.on("data", (chunk: Buffer) => {
+          if (chunk.toString("utf8").includes(config.service.readinessStdoutPattern)) {
+            clearTimeout(timeout);
+            resolve();
+          }
+        });
+        jvmProc.on("exit", (code) => {
+          clearTimeout(timeout);
+          reject(new Error(`JVM exited prematurely with code ${code}`));
+        });
+        await readyPromise;
+
+        const baseUrl = `http://127.0.0.1:${port}`;
+        const httpFlowResults: HttpFlowCheckResult[] = [];
+
+        // 5. Execute all declarative HTTP checks from verify.config.json
+        for (const check of config.httpSmokeChecks) {
+          const res = await fetch(`${baseUrl}${check.path}`, {
+            method: check.method,
+            headers: check.headers,
+            body: check.body !== undefined ? JSON.stringify(check.body) : undefined,
+          });
+
+          const passed = res.status === check.expectedStatus;
+          if (passed) {
+            httpFlowResults.push({
+              flowName: check.name,
+              endpoint: `${check.method} ${check.path}`,
+              httpStatus: res.status,
+              passed: true,
+            });
+          } else {
+            let errorType: string | undefined;
+            let errorMessage: string | undefined;
+            try {
+              const rawBody = await res.text();
+              const parsed = JSON.parse(rawBody);
+              if (parsed && typeof parsed === "object") {
+                if ("error" in parsed && typeof parsed.error === "string") {
+                  errorType = parsed.error;
+                }
+                if ("stackTrace" in parsed && typeof parsed.stackTrace === "string") {
+                  errorMessage = parsed.stackTrace;
+                } else if ("message" in parsed && typeof parsed.message === "string") {
+                  errorMessage = parsed.message;
+                }
+              }
+            } catch {
+              // Non-JSON error payload
+            }
+
+            httpFlowResults.push({
+              flowName: check.name,
+              endpoint: `${check.method} ${check.path}`,
+              httpStatus: res.status,
+              passed: false,
+              errorType,
+              errorMessage,
+            });
+          }
+        }
+
+        return {
+          gitRef,
+          commitSha,
+          mavenCompileAndUnitTestPassed,
+          dependencyGraph,
+          httpFlowResults,
+        };
+      } finally {
+        jvmProc.kill("SIGKILL");
+      }
     } finally {
-      jvmProc.kill("SIGKILL");
+      execFileSync("git", ["worktree", "remove", "--force", tmpWorktreeDir], {
+        cwd: this.repoRoot,
+        stdio: "pipe",
+      });
     }
   }
 
   computeUpgradeImpact(
-    baseline: EnvironmentExecutionResult,
-    candidate: EnvironmentExecutionResult
+    baseline: GitRefExecutionResult,
+    candidate: GitRefExecutionResult
   ): UpgradeImpactReport {
-    return this.adapter.analyzeTransitiveUpgradeImpact(
+    return this.adapter.analyzeUpgradeImpact(
       baseline.dependencyGraph,
-      candidate.dependencyGraph,
-      "org.yaml",
-      "snakeyaml"
+      candidate.dependencyGraph
     );
   }
 }

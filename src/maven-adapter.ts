@@ -12,51 +12,42 @@ export interface MavenNode {
   parentArtifact: string | null;
 }
 
+export interface DependencyVersionChange {
+  groupId: string;
+  artifactId: string;
+  oldVersion: string;
+  newVersion: string;
+  isTransitive: boolean;
+  parentDirectArtifact: string | null;
+}
+
 export interface BytecodeLinkageIssue {
   callerJar: string;
   callerClass: string;
   targetJar: string;
   targetClass: string;
   missingMethodDescriptor: string;
-  availableConstructorsInTarget: string[];
+  availableSignaturesInTarget: string[];
 }
 
 export interface UpgradeImpactReport {
-  upgradedArtifact: string;
-  oldVersion: string;
-  newVersion: string;
-  isTransitive: boolean;
-  parentDirectArtifact: string | null;
-  affectedAppMethods: Array<{
-    className: string;
-    methodName: string;
-    httpEndpoint: string;
-    coveredByExistingUnitTests: boolean;
-  }>;
+  changes: DependencyVersionChange[];
   bytecodeLinkageIssues: BytecodeLinkageIssue[];
 }
 
 /**
- * Real Java/Maven Dependency & Bytecode Impact Adapter.
- * Uses `mvn dependency:tree` and the JDK's `javap` bytecode disassembler
- * to detect binary linkage failures (NoSuchMethodError) across direct and transitive JARs.
+ * Resolves Maven dependency trees (`mvn dependency:tree`), diffs baseline vs. candidate graphs
+ * without hardcoded artifact names, and scans parent JAR classes (`jar tf` + `javap -c/-s`)
+ * for broken binary linkage against upgraded transitive JARs.
  */
 export class MavenDependencyAdapter {
   private m2Repo = path.join(os.homedir(), ".m2", "repository");
 
-  constructor(private projectDir: string) {}
-
-  private pomPath(): string {
-    return path.join(this.projectDir, "pom.xml");
-  }
-
-  /**
-   * Executes `mvn dependency:tree` and parses the hierarchy of direct and transitive JARs.
-   */
-  resolveDependencyGraph(): MavenNode[] {
+  resolveDependencyGraph(projectDir: string): MavenNode[] {
+    const pomPath = path.join(projectDir, "pom.xml");
     const output = execFileSync(
       "mvn",
-      ["-f", this.pomPath(), "dependency:tree", "-Dtokens=whitespace"],
+      ["-f", pomPath, "dependency:tree", "-Dtokens=whitespace"],
       { encoding: "utf8" }
     );
 
@@ -99,6 +90,31 @@ export class MavenDependencyAdapter {
     return nodes;
   }
 
+  diffDependencyGraphs(
+    baselineGraph: MavenNode[],
+    candidateGraph: MavenNode[]
+  ): DependencyVersionChange[] {
+    const changes: DependencyVersionChange[] = [];
+
+    for (const cand of candidateGraph) {
+      const base = baselineGraph.find(
+        (b) => b.groupId === cand.groupId && b.artifactId === cand.artifactId
+      );
+      if (!base || base.version === cand.version) continue;
+
+      changes.push({
+        groupId: cand.groupId,
+        artifactId: cand.artifactId,
+        oldVersion: base.version,
+        newVersion: cand.version,
+        isTransitive: base.depth > 1 || cand.depth > 1,
+        parentDirectArtifact: cand.parentArtifact ?? base.parentArtifact,
+      });
+    }
+
+    return changes;
+  }
+
   private jarPath(groupId: string, artifactId: string, version: string): string {
     return path.join(
       this.m2Repo,
@@ -110,142 +126,141 @@ export class MavenDependencyAdapter {
   }
 
   /**
-   * Uses `javap -c` to inspect bytecode instructions in the parent direct JAR
-   * against the upgraded transitive JAR's class method descriptors.
+   * Lists `.class` entries in the caller JAR via `jar tf`, disassembles them via `javap -c`,
+   * and verifies that every referenced constructor/method in the upgraded target JAR still exists.
    */
-  inspectBytecodeLinkage(
-    parentGroupId: string,
-    parentArtifactId: string,
-    parentVersion: string,
+  inspectJarPairLinkage(
+    parentCoord: string,
     targetGroupId: string,
     targetArtifactId: string,
     targetNewVersion: string
   ): BytecodeLinkageIssue[] {
-    const parentJar = this.jarPath(parentGroupId, parentArtifactId, parentVersion);
+    const [pGroup, pArtifact, pVersion] = parentCoord.split(":");
+    const parentJar = this.jarPath(pGroup, pArtifact, pVersion);
     const targetJar = this.jarPath(targetGroupId, targetArtifactId, targetNewVersion);
 
     if (!fs.existsSync(parentJar) || !fs.existsSync(targetJar)) {
       return [];
     }
 
-    // Disassemble YAMLParser in jackson-dataformat-yaml to inspect its invokespecial calls into org.yaml.snakeyaml
-    const callerClass = "com.fasterxml.jackson.dataformat.yaml.YAMLParser";
-    const disassembled = execFileSync("javap", ["-cp", parentJar, "-c", callerClass], {
-      encoding: "utf8",
-    });
+    const parentClasses = execFileSync("jar", ["tf", parentJar], { encoding: "utf8" })
+      .split("\n")
+      .filter((entry) => entry.endsWith(".class") && !entry.includes("module-info"))
+      .map((entry) => entry.replace(/\.class$/, "").replace(/\//g, "."));
+
+    const targetClassesSet = new Set(
+      execFileSync("jar", ["tf", targetJar], { encoding: "utf8" })
+        .split("\n")
+        .filter((entry) => entry.endsWith(".class"))
+        .map((entry) => entry.replace(/\.class$/, ""))
+    );
+
+    if (parentClasses.length === 0) return [];
+
+    // Disassemble all classes in the parent JAR in a single javap invocation
+    const disassembled = execFileSync(
+      "javap",
+      ["-cp", parentJar, "-c", ...parentClasses],
+      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
+    );
 
     const issues: BytecodeLinkageIssue[] = [];
+    const targetDescriptorCache = new Map<string, string[]>();
 
-    // Extract Method references to org/yaml/snakeyaml/parser/ParserImpl
-    const methodRefRegex =
-      /invokespecial\s+#\d+\s+\/\/\s+Method\s+(org\/yaml\/snakeyaml\/[a-zA-Z0-9_/$]+)\."<init>":(\([^\s]+V)/g;
-    let match: RegExpExecArray | null;
-
-    while ((match = methodRefRegex.exec(disassembled)) !== null) {
-      const targetClassInternal = match[1];
-      const expectedDescriptor = match[2];
-      const targetClassDot = targetClassInternal.replace(/\//g, ".");
-
-      // Inspect target class in the upgraded transitive JAR using `javap -s` (internal type signatures)
-      const targetClassInfo = execFileSync(
-        "javap",
-        ["-cp", targetJar, "-s", targetClassDot],
-        { encoding: "utf8" }
-      );
-
-      const availableDescriptors: string[] = [];
-      const lines = targetClassInfo.split("\n");
-      for (let i = 0; i < lines.length; i++) {
-        if (lines[i].includes(`${targetClassDot}(`)) {
-          const sigLine = lines[i + 1] ?? "";
-          const descMatch = /descriptor:\s+(\S+)/.exec(sigLine);
-          if (descMatch) {
-            availableDescriptors.push(descMatch[1]);
-          }
-        }
+    let currentCallerClass = "unknown";
+    for (const line of disassembled.split("\n")) {
+      const classHeader = /^(?:public|protected|private|final|abstract|\s)*class\s+([a-zA-Z0-9_.$]+)/.exec(line);
+      if (classHeader) {
+        currentCallerClass = classHeader[1];
+        continue;
       }
 
-      if (!availableDescriptors.includes(expectedDescriptor)) {
-        issues.push({
-          callerJar: `${parentGroupId}:${parentArtifactId}:${parentVersion}`,
-          callerClass,
-          targetJar: `${targetGroupId}:${targetArtifactId}:${targetNewVersion}`,
-          targetClass: targetClassDot,
-          missingMethodDescriptor: `${targetClassDot}.<init>${expectedDescriptor}`,
-          availableConstructorsInTarget: availableDescriptors.map(
-            (d) => `${targetClassDot}.<init>${d}`
-          ),
-        });
+      const invokeMatch =
+        /invoke(?:special|virtual|static|interface)\s+#\d+(?:,\s*\d+)?\s+\/\/\s+(?:Interface)?Method\s+([a-zA-Z0-9_/$]+)\.(?:"<init>"|([a-zA-Z0-9_$]+)):(\([^\s]+)/.exec(
+          line
+        );
+      if (!invokeMatch) continue;
+
+      const targetInternalClass = invokeMatch[1];
+      const methodName = invokeMatch[2] ?? "<init>";
+      const expectedDescriptor = invokeMatch[3];
+
+      if (!targetClassesSet.has(targetInternalClass)) continue;
+      const targetClassDot = targetInternalClass.replace(/\//g, ".");
+
+      const cacheKey = `${targetClassDot}#${methodName}`;
+      let availableDescriptors = targetDescriptorCache.get(cacheKey);
+      if (!availableDescriptors) {
+        try {
+          const targetInfo = execFileSync(
+            "javap",
+            ["-cp", targetJar, "-s", targetClassDot],
+            { encoding: "utf8" }
+          );
+          availableDescriptors = [];
+          const infoLines = targetInfo.split("\n");
+          const searchToken =
+            methodName === "<init>" ? `${targetClassDot}(` : ` ${methodName}(`;
+
+          for (let i = 0; i < infoLines.length; i++) {
+            if (infoLines[i].includes(searchToken)) {
+              const descLine = infoLines[i + 1] ?? "";
+              const descMatch = /descriptor:\s+(\S+)/.exec(descLine);
+              if (descMatch) {
+                availableDescriptors.push(descMatch[1]);
+              }
+            }
+          }
+        } catch {
+          availableDescriptors = [];
+        }
+        targetDescriptorCache.set(cacheKey, availableDescriptors);
+      }
+
+      if (
+        availableDescriptors.length > 0 &&
+        !availableDescriptors.includes(expectedDescriptor)
+      ) {
+        const missingSig = `${targetClassDot}.${methodName}${expectedDescriptor}`;
+        if (!issues.some((i) => i.missingMethodDescriptor === missingSig)) {
+          issues.push({
+            callerJar: parentCoord,
+            callerClass: currentCallerClass,
+            targetJar: `${targetGroupId}:${targetArtifactId}:${targetNewVersion}`,
+            targetClass: targetClassDot,
+            missingMethodDescriptor: missingSig,
+            availableSignaturesInTarget: availableDescriptors.map(
+              (d) => `${targetClassDot}.${methodName}${d}`
+            ),
+          });
+        }
       }
     }
 
     return issues;
   }
 
-  /**
-   * Combines Maven dependency tree, application source/test scan, and javap bytecode
-   * linkage inspection into a structured UpgradeImpactReport.
-   */
-  analyzeTransitiveUpgradeImpact(
+  analyzeUpgradeImpact(
     baselineGraph: MavenNode[],
-    candidateGraph: MavenNode[],
-    targetGroupId: string,
-    targetArtifactId: string
+    candidateGraph: MavenNode[]
   ): UpgradeImpactReport {
-    const baseNode = baselineGraph.find(
-      (n) => n.groupId === targetGroupId && n.artifactId === targetArtifactId
-    );
-    const candNode = candidateGraph.find(
-      (n) => n.groupId === targetGroupId && n.artifactId === targetArtifactId
-    );
+    const changes = this.diffDependencyGraphs(baselineGraph, candidateGraph);
+    const bytecodeLinkageIssues: BytecodeLinkageIssue[] = [];
 
-    const oldVersion = baseNode?.version ?? "unknown";
-    const newVersion = candNode?.version ?? "unknown";
-    const parentCoord = candNode?.parentArtifact ?? baseNode?.parentArtifact ?? null;
-
-    let bytecodeLinkageIssues: BytecodeLinkageIssue[] = [];
-    if (parentCoord) {
-      const [pGroup, pArtifact, pVersion] = parentCoord.split(":");
-      bytecodeLinkageIssues = this.inspectBytecodeLinkage(
-        pGroup,
-        pArtifact,
-        pVersion,
-        targetGroupId,
-        targetArtifactId,
-        newVersion
-      );
-    }
-
-    // Scan application source and unit test coverage for YAMLFactory usage
-    const mainJavaPath = path.join(
-      this.projectDir,
-      "src/main/java/com/example/invoicing/InvoiceServer.java"
-    );
-    const testJavaPath = path.join(
-      this.projectDir,
-      "src/test/java/com/example/invoicing/InvoiceUnitTest.java"
-    );
-    const mainSource = fs.readFileSync(mainJavaPath, "utf8");
-    const testSource = fs.readFileSync(testJavaPath, "utf8");
-
-    const affectedAppMethods: UpgradeImpactReport["affectedAppMethods"] = [];
-    if (mainSource.includes("YAMLFactory")) {
-      const coveredByUnitTests = testSource.includes("exportInvoiceAsYaml");
-      affectedAppMethods.push({
-        className: "com.example.invoicing.InvoiceServer",
-        methodName: "exportInvoiceAsYaml",
-        httpEndpoint: "POST /api/invoices/export-yaml",
-        coveredByExistingUnitTests: coveredByUnitTests,
-      });
+    for (const change of changes) {
+      if (change.parentDirectArtifact) {
+        const issues = this.inspectJarPairLinkage(
+          change.parentDirectArtifact,
+          change.groupId,
+          change.artifactId,
+          change.newVersion
+        );
+        bytecodeLinkageIssues.push(...issues);
+      }
     }
 
     return {
-      upgradedArtifact: `${targetGroupId}:${targetArtifactId}`,
-      oldVersion,
-      newVersion,
-      isTransitive: (baseNode?.depth ?? 2) > 1,
-      parentDirectArtifact: parentCoord,
-      affectedAppMethods,
+      changes,
       bytecodeLinkageIssues,
     };
   }
