@@ -4,11 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { JavaUpgradeVerificationEngine, RunSummary, TestSummary } from "./verification-engine.js";
 
-const REPORT_OUTPUT_PATH = path.resolve("docs/JAVA_UPGRADE_VERIFICATION_REPORT.md");
-
 function parseArgs(argv: string[]) {
   const args: Record<string, string> = {
     project: "java-service",
+    repo: ".",
+    out: "docs/JAVA_UPGRADE_VERIFICATION_REPORT.md",
     base: "main",
     candidate: "snyk/upgrade-snakeyaml-2.2",
     remediated: "fix/upgrade-jackson-yaml-2.15.4",
@@ -73,14 +73,19 @@ function createEphemeralDemoGitRepo(sourceProjectDir: string): string {
   return tmpRepo;
 }
 
-function testBadge(summary: TestSummary | null | undefined): string {
+function testBadge(
+  summary: TestSummary | null | undefined,
+  buildOk = true
+): string {
+  if (!buildOk) return "**BUILD FAILED**";
   if (!summary) return "not run";
   if (summary.failed === 0) return `PASS (${summary.total}/${summary.total})`;
   return `**FAIL (${summary.failed}/${summary.total} failed)**`;
 }
 
 function renderReport(summary: RunSummary): string {
-  const { analysis, impact, probe, baseline, candidate, remediated } = summary;
+  const { analysis, impact, probe, baseline, candidate, remediated, reachability, coverage, changedCoverage } =
+    summary;
   const lines: string[] = [];
 
   lines.push("# Git Baseline-vs-Candidate Java/Maven Upgrade Verification Report");
@@ -149,6 +154,34 @@ function renderReport(summary: RunSummary): string {
   }
   lines.push("");
 
+  // Section 3b: Spring reachability and coverage correlation
+  lines.push("## 3b. Spring Route Reachability & Test Coverage Correlation");
+  lines.push(
+    `- JaCoCo: ${coverage.ok ? "ok" : "unavailable"} (${coverage.coveredMethodCount} covered methods across ${coverage.classCount} classes)${coverage.note ? ` — ${coverage.note}` : ""}`
+  );
+  lines.push(
+    `- Application methods referencing changed dependencies: **${changedCoverage.referencingMethods}** across ${changedCoverage.referencingClasses} classes; covered by existing tests: **${changedCoverage.coveredReferencingMethods}**`
+  );
+  if (reachability.length === 0) {
+    lines.push("- No Spring MVC routes discovered (non-Spring app or no controllers).");
+  } else {
+    lines.push("");
+    lines.push("| Route | Status | Changed refs | Unresolved on path | Covered methods | Verifiable |");
+    lines.push("| :--- | :---: | :--- | :--- | :---: | :--- |");
+    for (const r of reachability) {
+      const refs = r.changedReferences.length > 0 ? r.changedReferences.slice(0, 3).map((x) => `\`${x}\``).join(", ") : "—";
+      const unresolved =
+        r.unresolvedOnPath.length > 0
+          ? r.unresolvedOnPath.slice(0, 2).map((x) => `\`${x}\``).join(", ")
+          : "—";
+      const verifiable = r.verifiable ? "yes" : `no — ${r.unverifiedReason}`;
+      lines.push(
+        `| \`${r.route.httpMethod} ${r.route.path}\` | ${r.status} | ${refs} | ${unresolved} | ${r.coveredMethodCount}/${r.reachableMethodCount} | ${verifiable} |`
+      );
+    }
+  }
+  lines.push("");
+
   // Section 4: Execution matrix
   lines.push("## 4. Execution Matrix (existing tests → auto-generated tests → live HTTP)");
   const header = [
@@ -164,8 +197,12 @@ function renderReport(summary: RunSummary): string {
   lines.push(`| ${header.join(" | ")} |`);
   lines.push(`| ${align.join(" | ")} |`);
 
-  const existingRow = ["Existing `mvn test`", testBadge(baseline.existing), testBadge(candidate.existing)];
-  if (remediated) existingRow.push(testBadge(remediated.existing));
+  const existingRow = [
+    "Existing `mvn test`",
+    testBadge(baseline.existing, baseline.buildOk),
+    testBadge(candidate.existing, candidate.buildOk),
+  ];
+  if (remediated) existingRow.push(testBadge(remediated.existing, remediated.buildOk));
   lines.push(`| ${existingRow.join(" | ")} |`);
 
   const generatedRow = [
@@ -176,14 +213,15 @@ function renderReport(summary: RunSummary): string {
   if (remediated) generatedRow.push(testBadge(remediated.generated));
   lines.push(`| ${generatedRow.join(" | ")} |`);
 
-  for (const route of analysis.uncoveredRoutes) {
+  for (const route of summary.probeRoutes) {
     const key = `${route.httpMethod} ${route.path}`;
     const cell = (ref: typeof baseline) => {
       const result = ref.http.find((h) => h.endpoint === key);
       if (!result) return "not probed";
-      return result.passed
-        ? `PASS (HTTP ${result.status})`
-        : `**FAIL (HTTP ${result.status})**`;
+      if (!result.passed) return `**FAIL (HTTP ${result.status})**`;
+      return result.status >= 400
+        ? `PASS (HTTP ${result.status}, pre-existing)`
+        : `PASS (HTTP ${result.status})`;
     };
     const row = [`Live \`${key}\``, cell(baseline), cell(candidate)];
     if (remediated) row.push(cell(remediated));
@@ -213,7 +251,8 @@ function renderReport(summary: RunSummary): string {
   lines.push("");
 
   lines.push("## 6. Baseline Probe");
-  lines.push(`- Baseline existing tests: ${testBadge(probe.existing)}`);
+  lines.push(`- Baseline build: ${probe.buildOk ? "ok" : "**FAILED**"}`);
+  lines.push(`- Baseline existing tests: ${testBadge(probe.existing, probe.buildOk)}`);
   lines.push(`- Baseline probe generation: ${probe.probePassed ? "PASS" : `**FAIL** — \`${probe.probeFailureText ?? "unknown"}\``}`);
   lines.push(`- Golden values captured: ${probe.goldens.length}`);
   lines.push(
@@ -231,13 +270,15 @@ function renderReport(summary: RunSummary): string {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  const repoRoot = path.resolve(args.repo);
   const useOuterRepo =
-    gitRefExists(process.cwd(), args.base) &&
-    gitRefExists(process.cwd(), args.candidate);
+    gitRefExists(repoRoot, args.base) &&
+    gitRefExists(repoRoot, args.candidate);
 
   const targetRepoRoot = useOuterRepo
-    ? process.cwd()
+    ? repoRoot
     : createEphemeralDemoGitRepo(path.resolve(args.project));
+  const reportPath = path.resolve(args.out);
 
   try {
     const engine = new JavaUpgradeVerificationEngine(targetRepoRoot, args.project);
@@ -253,8 +294,8 @@ async function main() {
     const summary = await engine.run(args.base, args.candidate, remediatedRef);
 
     const report = renderReport(summary);
-    fs.mkdirSync(path.dirname(REPORT_OUTPUT_PATH), { recursive: true });
-    fs.writeFileSync(REPORT_OUTPUT_PATH, report, "utf8");
+    fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+    fs.writeFileSync(reportPath, report, "utf8");
 
     console.log("\n" + "=".repeat(92));
     console.log(report);
