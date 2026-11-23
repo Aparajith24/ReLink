@@ -140,7 +140,8 @@ export class JavaUpgradeVerificationEngine {
     private repoRoot: string,
     private projectSubpath: string,
     private modules?: string[],
-    private testFilter?: string
+    private testFilter?: string,
+    private skipLinkage?: boolean
   ) {}
 
   private async withWorktree<T>(
@@ -592,7 +593,9 @@ export class JavaUpgradeVerificationEngine {
   ): Promise<RunSummary> {
     const baseGraph = await this.getGraph(base);
     const candGraph = await this.getGraph(candidate);
-    const impact = this.adapter.analyzeUpgradeImpact(baseGraph, candGraph);
+    const impact = this.adapter.analyzeUpgradeImpact(baseGraph, candGraph, {
+      skipLinkage: this.skipLinkage,
+    });
 
     const namespaces = extractNamespaces(this.collectChangedJars(impact));
     const baselineScan = await this.withWorktree(base, ({ projectDir }) => ({

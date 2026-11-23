@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -162,7 +162,13 @@ export class MavenDependencyAdapter {
     };
 
     const parentClasses = listJar(parentJar)
-      .filter((entry) => entry.endsWith(".class") && !entry.includes("module-info"))
+      .filter(
+        (entry) =>
+          entry.endsWith(".class") &&
+          !entry.includes("module-info") &&
+          !entry.startsWith("META-INF/")
+      )
+      .slice(0, 600)
       .map((entry) => entry.replace(/\.class$/, "").replace(/\//g, "."));
 
     const targetClassesSet = new Set(
@@ -174,15 +180,13 @@ export class MavenDependencyAdapter {
     if (parentClasses.length === 0) return [];
 
     // Disassemble all classes in the parent JAR in a single javap invocation
-    let disassembled: string;
-    try {
-      disassembled = execFileSync("javap", ["-cp", parentJar, "-c", ...parentClasses], {
-        encoding: "utf8",
-        maxBuffer: 128 * 1024 * 1024,
-      });
-    } catch {
-      return [];
-    }
+    const javap = spawnSync("javap", ["-cp", parentJar, "-c", ...parentClasses], {
+      encoding: "utf8",
+      maxBuffer: 128 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (javap.status !== 0 || !javap.stdout) return [];
+    const disassembled = javap.stdout;
 
     const issues: BytecodeLinkageIssue[] = [];
     const targetDescriptorCache = new Map<string, string[]>();
@@ -262,12 +266,14 @@ export class MavenDependencyAdapter {
 
   analyzeUpgradeImpact(
     baselineGraph: MavenNode[],
-    candidateGraph: MavenNode[]
+    candidateGraph: MavenNode[],
+    options?: { skipLinkage?: boolean }
   ): UpgradeImpactReport {
     const changes = this.diffDependencyGraphs(baselineGraph, candidateGraph);
     const bytecodeLinkageIssues: BytecodeLinkageIssue[] = [];
 
-    for (const change of changes) {
+    // Linkage scanning is evidence, not the primary signal; bound it for large reactors.
+    if (!options?.skipLinkage) for (const change of changes.slice(0, 3)) {
       if (change.parentDirectArtifact) {
         const issues = this.inspectJarPairLinkage(
           change.parentDirectArtifact,

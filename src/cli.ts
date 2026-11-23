@@ -18,9 +18,14 @@ function parseArgs(argv: string[]) {
     remediated: "fix/upgrade-jackson-yaml-2.15.4",
   };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i].startsWith("--") && argv[i + 1]) {
-      args[argv[i].slice(2)] = argv[i + 1];
+    if (!argv[i].startsWith("--")) continue;
+    const key = argv[i].slice(2);
+    const next = argv[i + 1];
+    if (next !== undefined && !next.startsWith("--")) {
+      args[key] = next;
       i++;
+    } else {
+      args[key] = "true";
     }
   }
   return args;
@@ -368,7 +373,8 @@ async function main() {
       targetRepoRoot,
       args.project,
       moduleSelection,
-      args.testFilter || undefined
+      args.testFilter || undefined,
+      process.argv.includes("--no-linkage")
     );
 
     console.log(`1. Diffing Maven dependency graphs for [${args.base}] vs [${args.candidate}]...`);
