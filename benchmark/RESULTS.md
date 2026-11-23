@@ -1,6 +1,6 @@
-# BumpProof benchmark v2
+# ReLink benchmark v2
 
-Generated: 2026-11-23T06:19:53.310Z
+Generated: 2026-11-23T15:24:50.241Z
 
 Scope: three external repositories, controlled local branches only. No CVE claims are made against upstream projects.
 

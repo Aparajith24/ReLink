@@ -1,14 +1,14 @@
-# Maven Upgrade Verifier (Prototype)
+# ReLink
 
-A Git-based dependency-upgrade verification agent for Java/Maven services.
+ReLink verifies dependency and framework upgrades for Java/Maven services: it turns an upgrade ref into a merge decision backed by real execution evidence.
 
-Given a **Baseline** ref and a **Candidate** dependency-upgrade ref, it:
+Given a **Baseline** ref and a **Candidate** upgrade ref, it:
 
 1. Diffs `mvn dependency:tree` to find changed direct/transitive artifacts.
-2. Extracts the changed JARs' namespaces (`jar tf`) and finds application methods that touch them.
-3. Flags those call sites that have **zero references in `src/test/java`**.
-4. **Auto-generates JUnit 5 tests** for the uncovered call sites (no config file, no hand-written tests).
-5. Runs everything in isolated `git worktree` checkouts: existing tests → generated probe (baseline golden capture) → generated regression tests → live HTTP checks.
+2. Indexes compiled bytecode (ASM) and builds a Spring MVC graph: routes → handlers → services → repositories.
+3. Marks each route `reached`, `unknown` or `not_reached` against the changed dependency, and intersects with JaCoCo coverage.
+4. Generates JUnit 5 regression tests where the call site is a supported static method.
+5. Runs baseline, candidate and remediated refs in isolated `git worktree` checkouts, boots the service and probes verifiable routes.
 
 The generated regression test is the proof: it passes on the baseline ref and fails on the upgrade ref with the real JVM error (`NoSuchMethodError`), before anyone deploys or clicks through the app.
 

@@ -62,10 +62,10 @@ function gitHead(repo: string): string {
 }
 
 const lines: string[] = [];
-lines.push("# BumpProof — repository evaluation benchmark");
+lines.push("# ReLink — repository evaluation benchmark");
 lines.push("");
 lines.push(`Generated: ${new Date().toISOString()}`);
-lines.push(`Tool: \`maven-upgrade-verifier\` (auto-discovery prototype, no \`verify.config.json\`)`);
+lines.push(`Tool: \`relink\` (auto-discovery prototype, no \`verify.config.json\`)`);
 lines.push("");
 lines.push("## Preflight — baseline Maven build (`mvn -DskipTests package`)");
 lines.push("");

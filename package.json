@@ -1,7 +1,7 @@
 {
-  "name": "maven-upgrade-verifier",
+  "name": "relink",
   "version": "0.1.0",
-  "description": "Autonomous dependency-upgrade verification agent for Java/Maven services",
+  "description": "ReLink — verified dependency upgrades for Java/Maven services",
   "type": "module",
   "scripts": {
     "verify": "bun run src/cli.ts",

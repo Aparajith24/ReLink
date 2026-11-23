@@ -91,7 +91,7 @@ const header = [
   "Existing tests", "Baseline failures", "Seconds", "Notes",
 ];
 const lines: string[] = [];
-lines.push("# BumpProof benchmark v2 — Experiment 1 (baseline vs identical commit)");
+lines.push("# ReLink benchmark v2 — Experiment 1 (baseline vs identical commit)");
 lines.push("");
 lines.push(`Generated: ${new Date().toISOString()}`);
 lines.push("");

@@ -41,7 +41,7 @@ function statusFor(repo: string, experiment: string): string {
 }
 
 const lines: string[] = [];
-lines.push("# BumpProof benchmark v2");
+lines.push("# ReLink benchmark v2");
 lines.push("");
 lines.push(`Generated: ${new Date().toISOString()}`);
 lines.push("");

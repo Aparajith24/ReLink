@@ -142,7 +142,7 @@ const header = [
 ];
 
 const lines: string[] = [];
-lines.push("# BumpProof benchmark — Experiment 1 (baseline vs identical commit)");
+lines.push("# ReLink benchmark — Experiment 1 (baseline vs identical commit)");
 lines.push("");
 lines.push(`Generated: ${new Date().toISOString()}`);
 lines.push("");
