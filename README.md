@@ -1,25 +1,28 @@
 # Maven Upgrade Verifier (Prototype)
 
-A Git-based dependency-upgrade verification engine for Java/Maven services.
+A Git-based dependency-upgrade verification agent for Java/Maven services.
 
-When Snyk, Dependabot, or Renovate opens a dependency-upgrade branch, `maven-upgrade-verifier` checks out the **Baseline** Git ref and **Candidate** Git ref into isolated `git worktree` environments, diffs `mvn dependency:tree`, inspects bytecode binary linkage across direct and transitive JARs via `javap`, boots both Java service versions, and executes declarative HTTP smoke checks (`verify.config.json`) to catch runtime regressions that `mvn test` misses.
+Given a **Baseline** ref and a **Candidate** dependency-upgrade ref, it:
+
+1. Diffs `mvn dependency:tree` to find changed direct/transitive artifacts.
+2. Extracts the changed JARs' namespaces (`jar tf`) and finds application methods that touch them.
+3. Flags those call sites that have **zero references in `src/test/java`**.
+4. **Auto-generates JUnit 5 tests** for the uncovered call sites (no config file, no hand-written tests).
+5. Runs everything in isolated `git worktree` checkouts: existing tests → generated probe (baseline golden capture) → generated regression tests → live HTTP checks.
+
+The generated regression test is the proof: it passes on the baseline ref and fails on the upgrade ref with the real JVM error (`NoSuchMethodError`), before anyone deploys or clicks through the app.
 
 ---
 
 ## Quick Start
 
-### Prerequisites
-- **Java 21+** (`java`, `javap`, `jar` on `PATH`)
-- **Apache Maven 3.9+** (`mvn` on `PATH`)
-- **Bun 1.1+** (or Node.js 22+)
-
-### Run the SnakeYAML (`CVE-2022-1471`) Verification Demo
+Prerequisites: Java 21+ (`java`, `javap`, `jar`), Maven 3.9+ (`mvn`), Bun 1.1+.
 
 ```bash
 bun run verify
 ```
 
-Or pass explicit Git refs and project path:
+Or with explicit refs:
 
 ```bash
 bun run src/cli.ts \
@@ -29,63 +32,125 @@ bun run src/cli.ts \
   --remediated fix/upgrade-jackson-yaml-2.15.4
 ```
 
----
+If the demo branches do not exist in the current repo, the CLI creates them in a temporary `/tmp` Git repo (your repo history is untouched) and removes it afterwards.
 
-## What the Demo Reproduces
+Report: `docs/JAVA_UPGRADE_VERIFICATION_REPORT.md`.
 
-The repository includes three real Git branches demonstrating a classic transitive binary-incompatibility failure:
-
-1. **`main` (Baseline):**
-   - `java-service/pom.xml` depends on `com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.13.4`, which transitively resolves `org.yaml:snakeyaml:1.31` (affected by `CVE-2022-1471`).
-   - `mvn test` passes and all 3 HTTP smoke checks (`GET /health`, `POST /api/invoices`, `POST /api/invoices/export-yaml`) return `HTTP 200`.
-2. **`snyk/upgrade-snakeyaml-2.2` (Candidate Snyk Transitive Bump):**
-   - Overrides `org.yaml:snakeyaml` to `2.2` in `<dependencyManagement>` to remediate `CVE-2022-1471`.
-   - **`mvn test` passes green** because `javac` only compiles application sources against `jackson-dataformat-yaml:2.13.4` and existing unit tests only cover JSON invoice creation.
-   - **Caught by Verifier:**
-     - **Static Bytecode Scan (`jar tf` + `javap -c/-s`):** Detects that `YAMLParser` in `jackson-dataformat-yaml-2.13.4.jar` calls `org.yaml.snakeyaml.parser.ParserImpl.<init>(StreamReader)V`, which was deleted in `snakeyaml-2.2.jar`.
-     - **Runtime Smoke Check:** `POST /api/invoices/export-yaml` fails with `HTTP 500 java.lang.NoSuchMethodError`.
-3. **`fix/upgrade-jackson-yaml-2.15.4` (Remediated Branch):**
-   - Upgrades parent direct dependency `jackson-dataformat-yaml` to `2.15.4` alongside `snakeyaml:2.2`.
-   - `mvn test` passes, 0 `javap` linkage errors remain, and all 3 live HTTP checks return `HTTP 200`.
+A full run takes ~25s cold (3 refs × Maven build + JVM boot), and it never writes to your working tree.
 
 ---
 
-## Configuring Verification for a Java Service (`verify.config.json`)
+## 90-Second Demo Script
 
-Place a `verify.config.json` file in your Maven service directory:
-
-```json
-{
-  "projectName": "invoicing-service",
-  "mavenTestCommand": ["mvn", "test", "-q"],
-  "service": {
-    "mainClass": "com.example.invoicing.InvoiceServer",
-    "readinessStdoutPattern": "READY_ON_PORT:",
-    "startupTimeoutMs": 8000
-  },
-  "httpSmokeChecks": [
-    {
-      "name": "Application Startup & Health",
-      "method": "GET",
-      "path": "/health",
-      "expectedStatus": 200
-    }
-  ]
-}
+```bash
+git log --oneline --all --decorate -n 5   # show baseline / snyk / fix refs
+bun run verify                             # runs the whole pipeline
+sed -n '/## 4/,/## 6/p' docs/JAVA_UPGRADE_VERIFICATION_REPORT.md
 ```
 
+What to point at on screen, in order:
+
+1. **Section 1** — the tool found `InvoiceServer#exportInvoiceAsYaml()` by itself.
+2. **Section 1, Existing Tests column** — `None`; that is the coverage gap.
+3. **Section 4** — `mvn test` is green on all three refs, but the auto-generated regression test and the live route fail only on the Snyk ref.
+4. **Section 5** — the real `NoSuchMethodError` with the deleted `ParserImpl(StreamReader)` constructor.
+
 ---
 
-## What Works Today vs. Current Limitations
+## How Auto-Generation Works
 
-### What Works Today
-- **Real Git Worktree Isolation:** Checks out arbitrary `--base` and `--candidate` Git branches/commits into isolated temporary worktrees (`git worktree add --detach`) and cleans them up after execution.
-- **Dynamic Maven Tree Diffing:** Parses `mvn dependency:tree` across Baseline and Candidate refs to identify direct and transitive version changes and their parent artifacts without hardcoded coordinates.
-- **Whole-JAR Bytecode Linkage Scanning:** Lists all `.class` files in parent JARs (`jar tf`), disassembles method invocations (`javap -c`), and verifies method/constructor descriptors against upgraded transitive JARs (`javap -s`).
-- **Configurable Runtime Smoke Execution:** Boots the Java service from each Git worktree and compares HTTP check results defined in `verify.config.json`.
+```mermaid
+flowchart LR
+    A["1. Dependency diff<br/>snakeyaml 1.31 -> 2.2"] --> B["2. JAR namespaces<br/>org.yaml.snakeyaml.*<br/>com.fasterxml...yaml.*"]
+    B --> C["3. Call-site scan<br/>InvoiceServer.exportInvoiceAsYaml()<br/>+ route POST /api/invoices/export-yaml"]
+    C --> D["4. Coverage gap<br/>absent from src/test/java"]
+    D --> E["5. Baseline probe<br/>captures golden output"]
+    E --> F["6. Generated JUnit regression test<br/>PASS on baseline / FAIL on upgrade"]
+```
 
-### Current Limitations (Not Built Yet)
-- **Single-Module Maven Projects Only:** Does not yet resolve multi-module Maven reactor builds (`pom.xml` with `<modules>`).
-- **Direct Parent → Child JAR Depth:** Bytecode linkage scanning currently checks direct parent JARs against their upgraded child JARs; it does not yet walk 3+ hop transitive chains or use JaCoCo runtime coverage to auto-select JUnit tests.
-- **No Automated AI Patch Generation:** Reports the broken bytecode signature and runtime stack trace for human review; does not autonomously query Maven Central or edit `pom.xml` to open fix PRs.
-- **Local Process Execution:** Boots the JVM directly on localhost ports rather than building Docker images or starting Testcontainers dependencies.
+Generated test classes are written into the worktree's `src/test/java` (never into your working tree) and are named `GeneratedUpgradeProbe_<method>Test` / `GeneratedUpgradeRegression_<method>Test` so Maven Surefire discovers them.
+
+---
+
+## Demo: `CVE-2022-1471` (SnakeYAML)
+
+Three refs reproduce a real transitive binary-incompatibility failure:
+
+| Ref | Change | `mvn test` | Generated test | Live `POST /api/invoices/export-yaml` |
+| --- | --- | --- | --- | --- |
+| `main` | `jackson-dataformat-yaml:2.13.4` → `snakeyaml:1.31` | PASS | PASS | PASS (200) |
+| `snyk/upgrade-snakeyaml-2.2` | `<dependencyManagement>` pins `snakeyaml:2.2` | PASS | **FAIL** (`NoSuchMethodError`) | **FAIL** (500) |
+| `fix/upgrade-jackson-yaml-2.15.4` | parent bumped to `2.15.4` | PASS | PASS | PASS (200) |
+
+Why `mvn test` is green on the candidate: `javac` only compiles application sources against the direct parent JAR, and the repo's existing test only exercises the JSON path. The removed `ParserImpl(StreamReader)` constructor is only touched at runtime by the YAML endpoint.
+
+---
+
+## What Works Today
+
+- Real `git worktree` isolation per ref; no in-place `pom.xml` mutation, no dirty working tree.
+- Dynamic dependency-graph diffing (`mvn dependency:tree`) with no hardcoded coordinates.
+- Whole-JAR bytecode linkage scan (`jar tf` + `javap -c` / `javap -s`) between parent and upgraded JARs.
+- Automatic discovery of uncovered call sites and HTTP routes (no `verify.config.json`).
+- Baseline golden capture, JUnit 5 regression test generation, Surefire result parsing.
+- Baseline vs candidate vs remediated execution matrix.
+
+## Current Limitations (honest)
+
+- **Method support:** generated tests only cover `public static` methods returning non-void that take a single `String` JSON argument. Other signatures are reported as `skipped (unsupported signature)`.
+- **Input synthesis:** JSON arguments are synthesized from `.path("key").asText/asInt/asBoolean(...)` string literals in the method body. Other input construction is not inferred.
+- **Route discovery:** heuristic textual/AST-lite parsing for `com.sun.net.httpserver` `createContext` and Spring `@Get/PostMapping`. Dynamic routing or framework indirection may be missed.
+- **Service startup:** assumes the service is launched as `java -cp <classpath> <mainClass> <port>` and that it accepts the port as `args[0]` (or binds a matching port).
+- **Dependency linkage depth:** scans direct parent JARs against their upgraded child JARs (1 hop); does not walk arbitrary N-hop chains.
+- **Build shape:** single-module Maven projects only; no multi-module reactor support.
+- **No AI remediation:** reports the broken descriptor and stack trace; does not query Maven Central or edit `pom.xml` automatically.
+- **No GitHub integration / no Docker:** runs locally; no PR comments, no Testcontainers.
+
+## Roadmap (not built)
+
+Multi-module Maven, N-hop linkage chains, JaCoCo-based test selection, AI-diagnosed parent-version remediation, Docker/Testcontainers execution, GitHub App PR checks.
+
+---
+
+## Project Status
+
+**Milestone 1 — real Git baseline-vs-candidate verification: done.**
+
+| Milestone | Status | Notes |
+| --- | --- | --- |
+| 1. Real Git-based verification | **Done** | `git worktree` per ref; no in-place `pom.xml` mutation |
+| 2. Generic Java verification contract | **Done (auto-discovery)** | `verify.config.json` removed; call sites and routes are discovered from source |
+| 3. Generalised impact analysis | Partial | 1-hop parent→child linkage, single-module, no JaCoCo test selection |
+| 4. GitHub integration | Not started | No PR comments / GitHub App |
+| 5. Intelligent diagnosis & remediation | Not started | Reports evidence only; no autonomous patch |
+
+Outreach readiness (advisor checklist):
+
+| Item | Status |
+| --- | --- |
+| Working baseline-vs-candidate engine | Done |
+| Reproducible SnakeYAML runtime failure | Done |
+| Configurable/auto-discovery setup (no hardcoded endpoints) | Done |
+| README with what works / what doesn't | Done |
+| 90-second demo video | **To do (you)** |
+| One independent Java/Maven repo tested | **To do (you)** — using a different public repo surfaces real framework/route gaps |
+
+Next steps before talking to engineers:
+
+1. Record the 90-second demo above.
+2. Run `bun run src/cli.ts --project <path> --base <sha> --candidate <sha>` against one external public Java/Maven repo and note every discovery gap.
+3. Audit 10 real Snyk/Dependabot Java upgrade PRs: compile failure vs. green-CI runtime regression vs. no regression.
+4. Then 15 engineer conversations.
+
+---
+
+## Layout
+
+- `java-service/` — Java 21 + Maven fixture service with JSON and YAML invoice endpoints.
+- `src/maven-adapter.ts` — dependency-tree diff + `javap`/`jar tf` bytecode linkage scanner.
+- `src/jar-namespaces.ts` — JAR namespace/symbol extraction.
+- `src/java-source-analyzer.ts` — call-site, route, input synthesis and coverage-gap analysis.
+- `src/test-generator.ts` — JUnit 5 probe and regression test generation.
+- `src/verification-engine.ts` — worktree orchestration, probe/verify, Surefire parsing, HTTP probing.
+- `src/cli.ts` — CLI, ephemeral demo repo, report rendering.
+- `docs/` — generated report + research notes (gitignored).

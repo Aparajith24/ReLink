@@ -2,54 +2,121 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   MavenDependencyAdapter,
   MavenNode,
   UpgradeImpactReport,
 } from "./maven-adapter.js";
+import { extractNamespaces, NamespaceIndex } from "./jar-namespaces.js";
+import {
+  analyzeJavaSources,
+  CallSite,
+  SourceAnalysis,
+  DiscoveredRoute,
+} from "./java-source-analyzer.js";
+import { generateProbeTest, generateRegressionTest } from "./test-generator.js";
 
-export interface HttpSmokeCheckConfig {
+export interface GoldenValue {
+  methodName: string;
+  value: string;
+}
+
+export interface HttpCheckResult {
   name: string;
-  method: "GET" | "POST" | "PUT" | "DELETE";
-  path: string;
-  headers?: Record<string, string>;
-  body?: unknown;
-  expectedStatus: number;
-}
-
-export interface ProjectVerifyConfig {
-  projectName: string;
-  mavenTestCommand?: string[];
-  service: {
-    mainClass: string;
-    readinessStdoutPattern: string;
-    startupTimeoutMs?: number;
-  };
-  httpSmokeChecks: HttpSmokeCheckConfig[];
-}
-
-export interface HttpFlowCheckResult {
-  flowName: string;
   endpoint: string;
-  httpStatus: number;
+  status: number;
+  expectedStatus: number;
   passed: boolean;
-  errorType?: string;
   errorMessage?: string;
 }
 
-export interface GitRefExecutionResult {
-  gitRef: string;
-  commitSha: string;
-  mavenCompileAndUnitTestPassed: boolean;
-  dependencyGraph: MavenNode[];
-  httpFlowResults: HttpFlowCheckResult[];
+export interface TestSummary {
+  total: number;
+  failed: number;
+  failureText: string | null;
 }
 
-/**
- * Git-native Baseline vs. Candidate Java/Maven Verification Engine.
- * Uses isolated `git worktree` checkouts and declarative `verify.config.json`
- * smoke checks (zero hardcoded endpoints or inline pom.xml mutations).
- */
+export interface RefVerifyResult {
+  gitRef: string;
+  commitSha: string;
+  existing: TestSummary;
+  generated: TestSummary | null;
+  http: HttpCheckResult[];
+  dependencyGraph: MavenNode[];
+}
+
+export interface BaselineProbe {
+  existing: TestSummary;
+  probePassed: boolean;
+  probeFailureText: string | null;
+  goldens: GoldenValue[];
+  httpGoldens: Map<string, number>;
+}
+
+export interface RunSummary {
+  impact: UpgradeImpactReport;
+  analysis: SourceAnalysis;
+  namespaces: NamespaceIndex;
+  probe: BaselineProbe;
+  baseline: RefVerifyResult;
+  candidate: RefVerifyResult;
+  remediated?: RefVerifyResult;
+}
+
+interface SurefireClassResult {
+  className: string;
+  total: number;
+  failed: number;
+  failureText: string | null;
+}
+
+function summarize(results: SurefireClassResult[]): TestSummary {
+  return {
+    total: results.reduce((acc, r) => acc + r.total, 0),
+    failed: results.reduce((acc, r) => acc + r.failed, 0),
+    failureText: results.find((r) => r.failureText)?.failureText ?? null,
+  };
+}
+
+function parseSurefire(projectDir: string): SurefireClassResult[] {
+  const reportsDir = path.join(projectDir, "target", "surefire-reports");
+  if (!fs.existsSync(reportsDir)) return [];
+
+  const results: SurefireClassResult[] = [];
+  for (const file of fs.readdirSync(reportsDir)) {
+    if (!file.startsWith("TEST-") || !file.endsWith(".xml")) continue;
+    const className = file.slice("TEST-".length, -".xml".length);
+    const xml = fs.readFileSync(path.join(reportsDir, file), "utf8");
+
+    const testsMatch = /\btests="(\d+)"/.exec(xml);
+    const failuresMatch = /\bfailures="(\d+)"/.exec(xml);
+    const errorsMatch = /\berrors="(\d+)"/.exec(xml);
+
+    const failureBlock = /<(?:failure|error)\b[^>]*>([\s\S]*?)<\/(?:failure|error)>/.exec(xml);
+    const failureText = failureBlock
+      ? failureBlock[1]
+          .replace(/<!\[CDATA\[/g, "")
+          .replace(/\]\]>/g, "")
+          .replace(/&lt;/g, "<")
+          .replace(/&gt;/g, ">")
+          .replace(/&amp;/g, "&")
+          .trim()
+          .split("\n")[0]
+          .slice(0, 400)
+      : null;
+
+    results.push({
+      className,
+      total: Number(testsMatch?.[1] ?? "0"),
+      failed: Number(failuresMatch?.[1] ?? "0") + Number(errorsMatch?.[1] ?? "0"),
+      failureText,
+    });
+  }
+
+  return results;
+}
+
 export class JavaUpgradeVerificationEngine {
   private adapter = new MavenDependencyAdapter();
 
@@ -58,158 +125,302 @@ export class JavaUpgradeVerificationEngine {
     private projectSubpath: string
   ) {}
 
-  /**
-   * Checks out `gitRef` into an isolated temporary git worktree, builds and tests
-   * the Maven project, starts the configured Java service, and runs all configured HTTP checks.
-   */
-  async executeGitRef(gitRef: string, port: number): Promise<GitRefExecutionResult> {
-    const commitSha = execFileSync("git", ["rev-parse", "--short", gitRef], {
+  private async withWorktree<T>(
+    ref: string,
+    fn: (ctx: { projectDir: string; commitSha: string }) => Promise<T> | T
+  ): Promise<T> {
+    const commitSha = execFileSync("git", ["rev-parse", "--short", ref], {
       cwd: this.repoRoot,
       encoding: "utf8",
     }).trim();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `maven-verify-${commitSha}-`));
 
-    const tmpWorktreeDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), `maven-verify-${commitSha}-`)
-    );
-
-    execFileSync("git", ["worktree", "add", "--detach", tmpWorktreeDir, gitRef], {
+    execFileSync("git", ["worktree", "add", "--detach", dir, ref], {
       cwd: this.repoRoot,
       stdio: "pipe",
     });
 
     try {
-      const projectDir = path.join(tmpWorktreeDir, this.projectSubpath);
-      const pomFile = path.join(projectDir, "pom.xml");
-      const configPath = path.join(projectDir, "verify.config.json");
-      const config: ProjectVerifyConfig = JSON.parse(
-        fs.readFileSync(configPath, "utf8")
-      );
-
-      // 1. Run configured Maven unit test command (default: `mvn test -q`)
-      let mavenCompileAndUnitTestPassed = false;
-      try {
-        execFileSync("mvn", ["-f", pomFile, "test", "-q"], { stdio: "pipe" });
-        mavenCompileAndUnitTestPassed = true;
-      } catch {
-        mavenCompileAndUnitTestPassed = false;
-      }
-
-      // 2. Resolve Maven dependency tree in this worktree
-      const dependencyGraph = this.adapter.resolveDependencyGraph(projectDir);
-
-      // 3. Build runtime classpath via `mvn dependency:build-classpath`
-      const cpFile = path.join(projectDir, "target", "classpath.txt");
-      execFileSync(
-        "mvn",
-        ["-f", pomFile, "dependency:build-classpath", `-Dmdep.outputFile=${cpFile}`, "-q"],
-        { stdio: "pipe" }
-      );
-      const depsClasspath = fs.readFileSync(cpFile, "utf8").trim();
-      const classesDir = path.join(projectDir, "target", "classes");
-      const fullClasspath = `${classesDir}:${depsClasspath}`;
-
-      // 4. Boot the configured Java service in an isolated child process
-      const jvmProc = spawn(
-        "java",
-        ["-cp", fullClasspath, config.service.mainClass, String(port)],
-        { stdio: ["ignore", "pipe", "pipe"] }
-      );
-
-      try {
-        const { promise: readyPromise, resolve, reject } = Promise.withResolvers<void>();
-        const timeoutMs = config.service.startupTimeoutMs ?? 8000;
-        const timeout = setTimeout(
-          () => reject(new Error(`JVM startup timeout after ${timeoutMs}ms`)),
-          timeoutMs
-        );
-
-        jvmProc.stdout.on("data", (chunk: Buffer) => {
-          if (chunk.toString("utf8").includes(config.service.readinessStdoutPattern)) {
-            clearTimeout(timeout);
-            resolve();
-          }
-        });
-        jvmProc.on("exit", (code) => {
-          clearTimeout(timeout);
-          reject(new Error(`JVM exited prematurely with code ${code}`));
-        });
-        await readyPromise;
-
-        const baseUrl = `http://127.0.0.1:${port}`;
-        const httpFlowResults: HttpFlowCheckResult[] = [];
-
-        // 5. Execute all declarative HTTP checks from verify.config.json
-        for (const check of config.httpSmokeChecks) {
-          const res = await fetch(`${baseUrl}${check.path}`, {
-            method: check.method,
-            headers: check.headers,
-            body: check.body !== undefined ? JSON.stringify(check.body) : undefined,
-          });
-
-          const passed = res.status === check.expectedStatus;
-          if (passed) {
-            httpFlowResults.push({
-              flowName: check.name,
-              endpoint: `${check.method} ${check.path}`,
-              httpStatus: res.status,
-              passed: true,
-            });
-          } else {
-            let errorType: string | undefined;
-            let errorMessage: string | undefined;
-            try {
-              const rawBody = await res.text();
-              const parsed = JSON.parse(rawBody);
-              if (parsed && typeof parsed === "object") {
-                if ("error" in parsed && typeof parsed.error === "string") {
-                  errorType = parsed.error;
-                }
-                if ("stackTrace" in parsed && typeof parsed.stackTrace === "string") {
-                  errorMessage = parsed.stackTrace;
-                } else if ("message" in parsed && typeof parsed.message === "string") {
-                  errorMessage = parsed.message;
-                }
-              }
-            } catch {
-              // Non-JSON error payload
-            }
-
-            httpFlowResults.push({
-              flowName: check.name,
-              endpoint: `${check.method} ${check.path}`,
-              httpStatus: res.status,
-              passed: false,
-              errorType,
-              errorMessage,
-            });
-          }
-        }
-
-        return {
-          gitRef,
-          commitSha,
-          mavenCompileAndUnitTestPassed,
-          dependencyGraph,
-          httpFlowResults,
-        };
-      } finally {
-        jvmProc.kill("SIGKILL");
-      }
+      return await fn({ projectDir: path.join(dir, this.projectSubpath), commitSha });
     } finally {
-      execFileSync("git", ["worktree", "remove", "--force", tmpWorktreeDir], {
+      execFileSync("git", ["worktree", "remove", "--force", dir], {
         cwd: this.repoRoot,
         stdio: "pipe",
       });
     }
   }
 
-  computeUpgradeImpact(
-    baseline: GitRefExecutionResult,
-    candidate: GitRefExecutionResult
-  ): UpgradeImpactReport {
-    return this.adapter.analyzeUpgradeImpact(
-      baseline.dependencyGraph,
-      candidate.dependencyGraph
+  private runMvn(projectDir: string, extraArgs: string[]): void {
+    try {
+      execFileSync("mvn", ["-f", path.join(projectDir, "pom.xml"), ...extraArgs, "-q"], {
+        stdio: "pipe",
+        cwd: projectDir,
+      });
+    } catch {
+      // Surefire failures exit non-zero; results are read from the XML reports.
+    }
+  }
+
+  private buildRuntimeClasspath(projectDir: string): string {
+    const cpFile = path.join(projectDir, "target", "classpath.txt");
+    this.runMvn(projectDir, ["dependency:build-classpath", `-Dmdep.outputFile=${cpFile}`]);
+    const deps = fs.readFileSync(cpFile, "utf8").trim();
+    return `${path.join(projectDir, "target", "classes")}:${deps}`;
+  }
+
+  private writeTestSource(projectDir: string, className: string, source: string): void {
+    const packageMatch = /^package\s+([\w.]+);/m.exec(source);
+    const packagePath = packageMatch ? packageMatch[1].split(".").join(path.sep) : "";
+    const dir = path.join(projectDir, "src", "test", "java", packagePath);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${className}.java`), source, "utf8");
+  }
+
+  private async bootAndProbe(
+    projectDir: string,
+    mainClass: string,
+    port: number,
+    routes: DiscoveredRoute[],
+    goldenStatuses?: Map<string, number>
+  ): Promise<{ booted: boolean; results: HttpCheckResult[]; statuses: Map<string, number> }> {
+    const results: HttpCheckResult[] = [];
+    const statuses = new Map<string, number>();
+    if (routes.length === 0) return { booted: true, results, statuses };
+
+    const classpath = this.buildRuntimeClasspath(projectDir);
+    const jvm = spawn("java", ["-cp", classpath, mainClass, String(port)], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const deadline = Date.now() + 10_000;
+      let ready = false;
+      while (Date.now() < deadline) {
+        try {
+          await fetch(`${baseUrl}/`);
+          ready = true;
+          break;
+        } catch {
+          await sleep(150);
+        }
+      }
+
+      if (!ready) {
+        results.push({
+          name: "Service startup",
+          endpoint: `JVM ${mainClass}`,
+          status: 0,
+          expectedStatus: 200,
+          passed: false,
+          errorMessage: "Service did not accept connections within 10s",
+        });
+        return { booted: false, results, statuses };
+      }
+
+      for (const route of routes) {
+        const key = `${route.httpMethod} ${route.path}`;
+        const expected =
+          goldenStatuses?.get(key) ?? 200;
+        let status = 0;
+        let bodySnippet = "";
+        try {
+          const res = await fetch(`${baseUrl}${route.path}`, {
+            method: route.httpMethod,
+            headers: route.inputJson ? { "Content-Type": "application/json" } : undefined,
+            body: route.inputJson ?? undefined,
+          });
+          status = res.status;
+          bodySnippet = (await res.text()).slice(0, 300);
+        } catch (err) {
+          bodySnippet = err instanceof Error ? err.message : String(err);
+        }
+
+        statuses.set(key, status);
+        const matchedGolden = goldenStatuses ? status === expected : true;
+        results.push({
+          name: route.handlerMethod ?? route.path,
+          endpoint: key,
+          status,
+          expectedStatus: expected,
+          passed: matchedGolden && status < 400,
+          errorMessage:
+            matchedGolden && status < 400
+              ? undefined
+              : bodySnippet.replace(/\s+/g, " ").slice(0, 300),
+        });
+      }
+
+      return { booted: true, results, statuses };
+    } finally {
+      jvm.kill("SIGKILL");
+    }
+  }
+
+  async getGraph(ref: string): Promise<MavenNode[]> {
+    return this.withWorktree(ref, ({ projectDir }) =>
+      this.adapter.resolveDependencyGraph(projectDir)
     );
   }
+
+  async probeBaseline(ref: string, analysis: SourceAnalysis): Promise<BaselineProbe> {
+    return this.withWorktree(ref, async ({ projectDir }) => {
+      this.runMvn(projectDir, ["test"]);
+      const existing = summarize(
+        parseSurefire(projectDir).filter((r) => !r.className.includes("GeneratedUpgrade"))
+      );
+
+      const generatable = analysis.uncoveredCallSites.filter((s) => s.generatable);
+      const goldens: GoldenValue[] = [];
+      let probePassed = true;
+      let probeFailureText: string | null = null;
+
+      if (generatable.length > 0) {
+        for (const site of generatable) {
+          const probe = generateProbeTest(site);
+          this.writeTestSource(projectDir, probe.className, probe.source);
+        }
+
+        this.runMvn(projectDir, [
+          "test",
+          "-Dtest=GeneratedUpgradeProbe_*",
+          "-Dsurefire.failIfNoSpecifiedTests=false",
+        ]);
+
+        const probeResults = parseSurefire(projectDir).filter((r) =>
+          r.className.includes("GeneratedUpgradeProbe_")
+        );
+        const probeSummary = summarize(probeResults);
+        probePassed = probeSummary.failed === 0;
+        probeFailureText = probeSummary.failureText;
+
+        const probeDir = path.join(projectDir, "target", "upgrade-probe");
+        if (fs.existsSync(probeDir)) {
+          for (const site of generatable) {
+            const file = path.join(probeDir, `${site.methodName}.txt`);
+            if (fs.existsSync(file)) {
+              goldens.push({
+                methodName: site.methodName,
+                value: fs.readFileSync(file, "utf8"),
+              });
+            }
+          }
+        }
+      }
+
+      const httpProbe =
+        analysis.mainClass && analysis.uncoveredRoutes.length > 0
+          ? await this.bootAndProbe(projectDir, analysis.mainClass, 18081, analysis.uncoveredRoutes)
+          : { booted: true, results: [], statuses: new Map<string, number>() };
+
+      return {
+        existing,
+        probePassed,
+        probeFailureText,
+        goldens,
+        httpGoldens: httpProbe.statuses,
+      };
+    });
+  }
+
+  async verifyRef(
+    ref: string,
+    analysis: SourceAnalysis,
+    probe: BaselineProbe,
+    port: number
+  ): Promise<RefVerifyResult> {
+    return this.withWorktree(ref, async ({ projectDir, commitSha }) => {
+      const graph = this.adapter.resolveDependencyGraph(projectDir);
+
+      const goldenByMethod = new Map(probe.goldens.map((g) => [g.methodName, g.value]));
+      for (const site of analysis.uncoveredCallSites) {
+        if (!site.generatable) continue;
+        const golden = goldenByMethod.get(site.methodName);
+        if (golden === undefined) continue;
+        const test = generateRegressionTest(site, golden);
+        this.writeTestSource(projectDir, test.className, test.source);
+      }
+
+      this.runMvn(projectDir, ["test"]);
+
+      const allResults = parseSurefire(projectDir);
+      const existing = summarize(
+        allResults.filter((r) => !r.className.includes("GeneratedUpgrade"))
+      );
+      const generatedResults = allResults.filter((r) =>
+        r.className.includes("GeneratedUpgradeRegression_")
+      );
+
+      const http =
+        analysis.mainClass && analysis.uncoveredRoutes.length > 0
+          ? (
+              await this.bootAndProbe(
+                projectDir,
+                analysis.mainClass,
+                port,
+                analysis.uncoveredRoutes,
+                probe.httpGoldens
+              )
+            ).results
+          : [];
+
+      return {
+        gitRef: ref,
+        commitSha,
+        existing,
+        generated:
+          generatedResults.length > 0 ? summarize(generatedResults) : null,
+        http,
+        dependencyGraph: graph,
+      };
+    });
+  }
+
+  private collectChangedJars(impact: UpgradeImpactReport): string[] {
+    const coords = new Set<string>();
+    for (const change of impact.changes) {
+      coords.add(`${change.groupId}:${change.artifactId}:${change.newVersion}`);
+      if (change.parentDirectArtifact) coords.add(change.parentDirectArtifact);
+    }
+    const jars: string[] = [];
+    for (const coord of coords) {
+      const jar = this.adapter.jarPathForCoord(coord);
+      if (jar) jars.push(jar);
+    }
+    return jars;
+  }
+
+  async run(
+    base: string,
+    candidate: string,
+    remediated?: string
+  ): Promise<RunSummary> {
+    const baseGraph = await this.getGraph(base);
+    const candGraph = await this.getGraph(candidate);
+    const impact = this.adapter.analyzeUpgradeImpact(baseGraph, candGraph);
+
+    const namespaces = extractNamespaces(this.collectChangedJars(impact));
+    const analysis = await this.withWorktree(base, ({ projectDir }) =>
+      analyzeJavaSources(projectDir, namespaces)
+    );
+
+    const probe = await this.probeBaseline(base, analysis);
+    const baseline = await this.verifyRef(base, analysis, probe, 18082);
+    const candidateResult = await this.verifyRef(candidate, analysis, probe, 18083);
+    const remediatedResult = remediated
+      ? await this.verifyRef(remediated, analysis, probe, 18084)
+      : undefined;
+
+    return {
+      impact,
+      analysis,
+      namespaces,
+      probe,
+      baseline,
+      candidate: candidateResult,
+      remediated: remediatedResult,
+    };
+  }
 }
+
+export type { CallSite, DiscoveredRoute, SourceAnalysis };

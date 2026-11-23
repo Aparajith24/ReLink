@@ -125,6 +125,13 @@ export class MavenDependencyAdapter {
     );
   }
 
+  jarPathForCoord(coord: string): string | null {
+    const [groupId, artifactId, version] = coord.split(":");
+    if (!groupId || !artifactId || !version) return null;
+    const jar = this.jarPath(groupId, artifactId, version);
+    return fs.existsSync(jar) ? jar : null;
+  }
+
   /**
    * Lists `.class` entries in the caller JAR via `jar tf`, disassembles them via `javap -c`,
    * and verifies that every referenced constructor/method in the upgraded target JAR still exists.
