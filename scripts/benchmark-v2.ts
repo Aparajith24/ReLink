@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { indexBytecode } from "../src/bytecode-index.js";
-import { buildSpringGraph } from "../src/spring-graph.js";
+import { analyzeReachability, buildSpringGraph } from "../src/spring-graph.js";
+import { deriveRequestsFromTests } from "../src/request-derivation.js";
 import { JavaUpgradeVerificationEngine } from "../src/verification-engine.js";
 
 const TEST_ROOT = path.join(os.homedir(), "bumpproof-evaluation", "test");
@@ -61,9 +62,9 @@ for (const repo of REPOS) {
     const graph = buildSpringGraph(index);
     classes = index.classes.length;
     routes = graph.routes.length;
-    verifiableRoutes = graph.routes.filter(
-      (r) => r.httpMethod === "GET" && !r.path.includes("{")
-    ).length;
+    const requests = deriveRequestsFromTests(repoDir);
+    const reachability = analyzeReachability(graph, [], new Set(), requests);
+    verifiableRoutes = reachability.filter((r) => r.verifiable).length;
     unresolvedMethods = graph.unresolved.size;
     if (routes === 0) notes.push("no Spring MVC routes discovered");
     if (unresolvedMethods > 0) {

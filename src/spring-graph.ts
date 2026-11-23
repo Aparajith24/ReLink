@@ -1,4 +1,5 @@
 import { BytecodeIndex, IndexedAnnotation, IndexedClass, IndexedMethod } from "./bytecode-index.js";
+import { DerivedRequest, matchRequest, ProbeRequest } from "./request-derivation.js";
 
 export type HttpVerb = "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
 
@@ -250,9 +251,11 @@ export interface RouteReachability {
   reachableMethodCount: number;
   coveredMethodCount: number;
   coveredByTests: boolean;
-  /** safe to execute without invented input (GET, no path variables) */
+  /** safe to execute with a project-authored request (or a parameterless GET) */
   verifiable: boolean;
   unverifiedReason: string | null;
+  /** concrete request to execute, derived from the project's own tests */
+  probe: ProbeRequest | null;
 }
 
 function packageOfOwner(owner: string): string {
@@ -277,8 +280,13 @@ function matchesChangedPackage(owner: string, changedPackages: string[]): boolea
 export function analyzeReachability(
   graph: SpringGraph,
   changedPackages: string[],
-  coveredMethods: Set<string>
+  coveredMethods: Set<string>,
+  requests: DerivedRequest[] = []
 ): RouteReachability[] {
+  const literalRoutePaths = new Set(
+    graph.routes.filter((route) => !route.path.includes("{")).map((route) => route.path)
+  );
+
   return graph.routes.map((route) => {
     const reachable = reachableMethods(graph, [route.methodKey]);
 
@@ -308,13 +316,18 @@ export function analyzeReachability(
           ? "unknown"
           : "not_reached";
 
-    const hasPathVariables = route.path.includes("{");
-    const verifiable = route.httpMethod === "GET" && !hasPathVariables;
+    const derived = matchRequest(route, requests, literalRoutePaths);
+    const parameterlessGet =
+      route.httpMethod === "GET" && !route.path.includes("{")
+        ? { httpMethod: "GET" as const, path: route.path }
+        : null;
+    const probe = derived ?? parameterlessGet;
+    const verifiable = probe !== null;
     const unverifiedReason = verifiable
       ? null
       : route.httpMethod !== "GET"
-        ? "non-GET route: no derived request body"
-        : "path variables: no derived values";
+        ? "no project-authored request found for this mutation route"
+        : "path variables with no project-authored request";
 
     return {
       route,
@@ -326,6 +339,7 @@ export function analyzeReachability(
       coveredByTests: coveredMethodCount > 0,
       verifiable,
       unverifiedReason,
+      probe,
     };
   });
 }

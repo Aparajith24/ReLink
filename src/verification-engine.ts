@@ -25,6 +25,7 @@ import {
   RouteReachability,
 } from "./spring-graph.js";
 import { CoverageReport, runJacoco } from "./jacoco.js";
+import { deriveRequestsFromTests } from "./request-derivation.js";
 
 export interface GoldenValue {
   methodName: string;
@@ -263,10 +264,20 @@ export class JavaUpgradeVerificationEngine {
         let status = 0;
         let bodySnippet = "";
         try {
+          const headers: Record<string, string> = {};
+          let body: string | undefined;
+          if (route.formParams) {
+            body = new URLSearchParams(route.formParams).toString();
+            headers["Content-Type"] = route.contentType ?? "application/x-www-form-urlencoded";
+          } else if (route.inputJson) {
+            body = route.inputJson;
+            headers["Content-Type"] = route.contentType ?? "application/json";
+          }
+
           const res = await fetch(`${baseUrl}${route.path}`, {
             method: route.httpMethod,
-            headers: route.inputJson ? { "Content-Type": "application/json" } : undefined,
-            body: route.inputJson ?? undefined,
+            headers: Object.keys(headers).length > 0 ? headers : undefined,
+            body,
           });
           status = res.status;
           bodySnippet = (await res.text()).slice(0, 300);
@@ -447,12 +458,14 @@ export class JavaUpgradeVerificationEngine {
 
   private springProbeRoutes(reachability: RouteReachability[]): DiscoveredRoute[] {
     return reachability
-      .filter((r) => r.verifiable && r.status === "reached")
+      .filter((r) => r.status === "reached" && r.probe !== null)
       .map((r) => ({
-        path: r.route.path,
-        httpMethod: "GET" as const,
+        path: r.probe!.path,
+        httpMethod: r.probe!.httpMethod,
         handlerMethod: r.route.methodName,
-        inputJson: null,
+        inputJson: r.probe!.jsonBody ?? null,
+        formParams: r.probe!.formParams,
+        contentType: r.probe!.contentType,
         filePath: r.route.controller,
       }));
   }
@@ -464,7 +477,7 @@ export class JavaUpgradeVerificationEngine {
     const merged = new Map<string, DiscoveredRoute>();
     for (const route of analysis.uncoveredRoutes) {
       // Never send a bodyless non-GET request: without a derived body the route is unverified.
-      if (route.httpMethod !== "GET" && route.inputJson === null) continue;
+      if (route.httpMethod !== "GET" && route.inputJson === null && !route.formParams) continue;
       merged.set(`${route.httpMethod} ${route.path}`, route);
     }
     for (const route of this.springProbeRoutes(reachability)) {
@@ -498,9 +511,11 @@ export class JavaUpgradeVerificationEngine {
     const impact = this.adapter.analyzeUpgradeImpact(baseGraph, candGraph);
 
     const namespaces = extractNamespaces(this.collectChangedJars(impact));
-    const analysis = await this.withWorktree(base, ({ projectDir }) =>
-      analyzeJavaSources(projectDir, namespaces)
-    );
+    const baselineScan = await this.withWorktree(base, ({ projectDir }) => ({
+      analysis: analyzeJavaSources(projectDir, namespaces),
+      requests: deriveRequestsFromTests(projectDir),
+    }));
+    const analysis = baselineScan.analysis;
 
     const bytecodeGraph = await this.withWorktree(base, ({ projectDir }) => {
       this.runMvn(projectDir, ["test-compile"]);
@@ -514,7 +529,8 @@ export class JavaUpgradeVerificationEngine {
     const reachability = analyzeReachability(
       bytecodeGraph,
       namespaces.packages,
-      coverage.covered
+      coverage.covered,
+      baselineScan.requests
     );
     const changedCoverage = analyzeChangedCoverage(
       bytecodeGraph,

@@ -24,9 +24,11 @@ export interface CallSite {
 
 export interface DiscoveredRoute {
   path: string;
-  httpMethod: "GET" | "POST";
+  httpMethod: "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
   handlerMethod: string | null;
   inputJson: string | null;
+  formParams?: Record<string, string>;
+  contentType?: string;
   filePath: string;
 }
 
