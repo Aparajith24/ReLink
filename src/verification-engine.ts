@@ -16,6 +16,15 @@ import {
   DiscoveredRoute,
 } from "./java-source-analyzer.js";
 import { generateProbeTest, generateRegressionTest } from "./test-generator.js";
+import { indexBytecode } from "./bytecode-index.js";
+import {
+  analyzeChangedCoverage,
+  analyzeReachability,
+  buildSpringGraph,
+  ChangedCodeCoverage,
+  RouteReachability,
+} from "./spring-graph.js";
+import { CoverageReport, runJacoco } from "./jacoco.js";
 
 export interface GoldenValue {
   methodName: string;
@@ -40,6 +49,7 @@ export interface TestSummary {
 export interface RefVerifyResult {
   gitRef: string;
   commitSha: string;
+  buildOk: boolean;
   existing: TestSummary;
   generated: TestSummary | null;
   http: HttpCheckResult[];
@@ -47,6 +57,7 @@ export interface RefVerifyResult {
 }
 
 export interface BaselineProbe {
+  buildOk: boolean;
   existing: TestSummary;
   probePassed: boolean;
   probeFailureText: string | null;
@@ -55,9 +66,13 @@ export interface BaselineProbe {
 }
 
 export interface RunSummary {
+  probeRoutes: DiscoveredRoute[];
   impact: UpgradeImpactReport;
   analysis: SourceAnalysis;
   namespaces: NamespaceIndex;
+  reachability: RouteReachability[];
+  changedCoverage: ChangedCodeCoverage;
+  coverage: CoverageReport;
   probe: BaselineProbe;
   baseline: RefVerifyResult;
   candidate: RefVerifyResult;
@@ -150,14 +165,16 @@ export class JavaUpgradeVerificationEngine {
     }
   }
 
-  private runMvn(projectDir: string, extraArgs: string[]): void {
+  private runMvn(projectDir: string, extraArgs: string[]): boolean {
     try {
       execFileSync("mvn", ["-f", path.join(projectDir, "pom.xml"), ...extraArgs, "-q"], {
         stdio: "pipe",
         cwd: projectDir,
       });
+      return true;
     } catch {
-      // Surefire failures exit non-zero; results are read from the XML reports.
+      // Surefire test failures exit non-zero (reports still exist) — build errors don't.
+      return false;
     }
   }
 
@@ -181,6 +198,7 @@ export class JavaUpgradeVerificationEngine {
     mainClass: string,
     port: number,
     routes: DiscoveredRoute[],
+    springBoot: boolean,
     goldenStatuses?: Map<string, number>
   ): Promise<{ booted: boolean; results: HttpCheckResult[]; statuses: Map<string, number> }> {
     const results: HttpCheckResult[] = [];
@@ -188,13 +206,29 @@ export class JavaUpgradeVerificationEngine {
     if (routes.length === 0) return { booted: true, results, statuses };
 
     const classpath = this.buildRuntimeClasspath(projectDir);
-    const jvm = spawn("java", ["-cp", classpath, mainClass, String(port)], {
+    const launchArgs = springBoot
+      ? [
+          "-cp",
+          classpath,
+          mainClass,
+          `--server.port=${port}`,
+          "--spring.main.banner-mode=off",
+          "--spring.docker.compose.enabled=false",
+        ]
+      : ["-cp", classpath, mainClass, String(port)];
+    const jvm = spawn("java", launchArgs, {
       stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stderrTail = "";
+    jvm.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1500);
     });
 
     const baseUrl = `http://127.0.0.1:${port}`;
     try {
-      const deadline = Date.now() + 10_000;
+      const readyTimeoutMs = springBoot ? 45_000 : 10_000;
+      const deadline = Date.now() + readyTimeoutMs;
       let ready = false;
       while (Date.now() < deadline) {
         try {
@@ -213,7 +247,11 @@ export class JavaUpgradeVerificationEngine {
           status: 0,
           expectedStatus: 200,
           passed: false,
-          errorMessage: "Service did not accept connections within 10s",
+          errorMessage: `Service did not accept connections within ${readyTimeoutMs / 1000}s${
+            stderrTail.trim()
+              ? ` — ${stderrTail.trim().split("\n").pop()}`
+              : ""
+          }`,
         });
         return { booted: false, results, statuses };
       }
@@ -237,17 +275,16 @@ export class JavaUpgradeVerificationEngine {
         }
 
         statuses.set(key, status);
-        const matchedGolden = goldenStatuses ? status === expected : true;
+        const unchanged = status === expected;
         results.push({
           name: route.handlerMethod ?? route.path,
           endpoint: key,
           status,
           expectedStatus: expected,
-          passed: matchedGolden && status < 400,
-          errorMessage:
-            matchedGolden && status < 400
-              ? undefined
-              : bodySnippet.replace(/\s+/g, " ").slice(0, 300),
+          passed: unchanged,
+          errorMessage: unchanged
+            ? undefined
+            : bodySnippet.replace(/\s+/g, " ").slice(0, 300),
         });
       }
 
@@ -257,20 +294,42 @@ export class JavaUpgradeVerificationEngine {
     }
   }
 
+  async inspect(ref: string): Promise<{ graph: MavenNode[]; analysis: SourceAnalysis }> {
+    return this.withWorktree(ref, ({ projectDir }) => ({
+      graph: this.adapter.resolveDependencyGraph(projectDir),
+      analysis: analyzeJavaSources(projectDir, { packages: [], simpleClassNames: [] }),
+    }));
+  }
+
+  async runExistingTests(ref: string): Promise<TestSummary> {
+    return this.withWorktree(ref, ({ projectDir }) => {
+      this.runMvn(projectDir, ["test"]);
+      return summarize(
+        parseSurefire(projectDir).filter((r) => !r.className.includes("GeneratedUpgrade"))
+      );
+    });
+  }
+
   async getGraph(ref: string): Promise<MavenNode[]> {
     return this.withWorktree(ref, ({ projectDir }) =>
       this.adapter.resolveDependencyGraph(projectDir)
     );
   }
 
-  async probeBaseline(ref: string, analysis: SourceAnalysis): Promise<BaselineProbe> {
+  async probeBaseline(
+    ref: string,
+    analysis: SourceAnalysis,
+    probeRoutes: DiscoveredRoute[]
+  ): Promise<BaselineProbe> {
     return this.withWorktree(ref, async ({ projectDir }) => {
-      this.runMvn(projectDir, ["test"]);
+      const buildOk = this.runMvn(projectDir, ["test"]);
       const existing = summarize(
         parseSurefire(projectDir).filter((r) => !r.className.includes("GeneratedUpgrade"))
       );
 
-      const generatable = analysis.uncoveredCallSites.filter((s) => s.generatable);
+      const generatable = buildOk
+        ? analysis.uncoveredCallSites.filter((s) => s.generatable)
+        : [];
       const goldens: GoldenValue[] = [];
       let probePassed = true;
       let probeFailureText: string | null = null;
@@ -309,11 +368,18 @@ export class JavaUpgradeVerificationEngine {
       }
 
       const httpProbe =
-        analysis.mainClass && analysis.uncoveredRoutes.length > 0
-          ? await this.bootAndProbe(projectDir, analysis.mainClass, 18081, analysis.uncoveredRoutes)
+        buildOk && analysis.mainClass && probeRoutes.length > 0
+          ? await this.bootAndProbe(
+              projectDir,
+              analysis.mainClass,
+              18081,
+              probeRoutes,
+              analysis.stats.springBoot
+            )
           : { booted: true, results: [], statuses: new Map<string, number>() };
 
       return {
+        buildOk,
         existing,
         probePassed,
         probeFailureText,
@@ -327,7 +393,8 @@ export class JavaUpgradeVerificationEngine {
     ref: string,
     analysis: SourceAnalysis,
     probe: BaselineProbe,
-    port: number
+    port: number,
+    probeRoutes: DiscoveredRoute[]
   ): Promise<RefVerifyResult> {
     return this.withWorktree(ref, async ({ projectDir, commitSha }) => {
       const graph = this.adapter.resolveDependencyGraph(projectDir);
@@ -341,7 +408,7 @@ export class JavaUpgradeVerificationEngine {
         this.writeTestSource(projectDir, test.className, test.source);
       }
 
-      this.runMvn(projectDir, ["test"]);
+      const buildOk = this.runMvn(projectDir, ["test"]);
 
       const allResults = parseSurefire(projectDir);
       const existing = summarize(
@@ -352,13 +419,14 @@ export class JavaUpgradeVerificationEngine {
       );
 
       const http =
-        analysis.mainClass && analysis.uncoveredRoutes.length > 0
+        buildOk && analysis.mainClass && probeRoutes.length > 0
           ? (
               await this.bootAndProbe(
                 projectDir,
                 analysis.mainClass,
                 port,
-                analysis.uncoveredRoutes,
+                probeRoutes,
+                analysis.stats.springBoot,
                 probe.httpGoldens
               )
             ).results
@@ -367,6 +435,7 @@ export class JavaUpgradeVerificationEngine {
       return {
         gitRef: ref,
         commitSha,
+        buildOk,
         existing,
         generated:
           generatedResults.length > 0 ? summarize(generatedResults) : null,
@@ -374,6 +443,35 @@ export class JavaUpgradeVerificationEngine {
         dependencyGraph: graph,
       };
     });
+  }
+
+  private springProbeRoutes(reachability: RouteReachability[]): DiscoveredRoute[] {
+    return reachability
+      .filter((r) => r.verifiable && r.status === "reached")
+      .map((r) => ({
+        path: r.route.path,
+        httpMethod: "GET" as const,
+        handlerMethod: r.route.methodName,
+        inputJson: null,
+        filePath: r.route.controller,
+      }));
+  }
+
+  private mergeProbeRoutes(
+    analysis: SourceAnalysis,
+    reachability: RouteReachability[]
+  ): DiscoveredRoute[] {
+    const merged = new Map<string, DiscoveredRoute>();
+    for (const route of analysis.uncoveredRoutes) {
+      // Never send a bodyless non-GET request: without a derived body the route is unverified.
+      if (route.httpMethod !== "GET" && route.inputJson === null) continue;
+      merged.set(`${route.httpMethod} ${route.path}`, route);
+    }
+    for (const route of this.springProbeRoutes(reachability)) {
+      const key = `${route.httpMethod} ${route.path}`;
+      if (!merged.has(key)) merged.set(key, route);
+    }
+    return Array.from(merged.values());
   }
 
   private collectChangedJars(impact: UpgradeImpactReport): string[] {
@@ -404,17 +502,42 @@ export class JavaUpgradeVerificationEngine {
       analyzeJavaSources(projectDir, namespaces)
     );
 
-    const probe = await this.probeBaseline(base, analysis);
-    const baseline = await this.verifyRef(base, analysis, probe, 18082);
-    const candidateResult = await this.verifyRef(candidate, analysis, probe, 18083);
+    const bytecodeGraph = await this.withWorktree(base, ({ projectDir }) => {
+      this.runMvn(projectDir, ["test-compile"]);
+      return buildSpringGraph(indexBytecode([path.join(projectDir, "target", "classes")]));
+    });
+
+    const coverage = await this.withWorktree(base, ({ projectDir }) =>
+      runJacoco(projectDir, (args) => this.runMvn(projectDir, args))
+    );
+
+    const reachability = analyzeReachability(
+      bytecodeGraph,
+      namespaces.packages,
+      coverage.covered
+    );
+    const changedCoverage = analyzeChangedCoverage(
+      bytecodeGraph,
+      namespaces.packages,
+      coverage.covered
+    );
+
+    const probeRoutes = this.mergeProbeRoutes(analysis, reachability);
+    const probe = await this.probeBaseline(base, analysis, probeRoutes);
+    const baseline = await this.verifyRef(base, analysis, probe, 18082, probeRoutes);
+    const candidateResult = await this.verifyRef(candidate, analysis, probe, 18083, probeRoutes);
     const remediatedResult = remediated
-      ? await this.verifyRef(remediated, analysis, probe, 18084)
+      ? await this.verifyRef(remediated, analysis, probe, 18084, probeRoutes)
       : undefined;
 
     return {
+      probeRoutes,
       impact,
       analysis,
       namespaces,
+      reachability,
+      changedCoverage,
+      coverage,
       probe,
       baseline,
       candidate: candidateResult,
