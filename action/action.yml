@@ -1,5 +1,5 @@
 name: ReLink upgrade verification
-description: Verifies a dependency-upgrade ref against its baseline and fails on runtime regressions
+description: Verifies a dependency-upgrade ref against its baseline, comments the matrix on the PR, and can fail the job on a runtime regression
 inputs:
   project:
     description: Path to the Maven project inside the repository
@@ -13,17 +13,25 @@ inputs:
     required: false
     default: "HEAD"
   out:
-    description: Markdown report path
+    description: Markdown report path, relative to the workspace
     required: false
     default: relink-report.md
   json:
-    description: Machine-readable summary path
+    description: Machine-readable summary path, relative to the workspace
     required: false
     default: relink-summary.json
   fail-on-regression:
     description: Fail the step when a regression is detected
     required: false
     default: "true"
+  comment:
+    description: Post or update a pull-request comment with the report
+    required: false
+    default: "true"
+  github-token:
+    description: Token used to comment on the pull request
+    required: false
+    default: ${{ github.token }}
   java-version:
     required: false
     default: "21"
@@ -32,7 +40,7 @@ inputs:
     default: "1.1.14"
 outputs:
   report:
-    description: Path to the markdown report
+    description: Absolute path to the markdown report
     value: ${{ steps.verify.outputs.report }}
   regressions:
     description: Number of detected regressions
@@ -48,13 +56,20 @@ runs:
     - uses: oven-sh/setup-bun@v2
       with:
         bun-version: ${{ inputs.bun-version }}
+
     - name: Install ReLink dependencies
       shell: bash
-      run: bun install --frozen-lockfile
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_ACTION_PATH/.."
+        bun install --frozen-lockfile
+
     - name: Verify upgrade
       id: verify
       shell: bash
       env:
+        RELINK_HOME: ${{ github.action_path }}/..
+        WORKSPACE: ${{ github.workspace }}
         PROJECT: ${{ inputs.project }}
         BASE: ${{ inputs.base }}
         CANDIDATE: ${{ inputs.candidate }}
@@ -63,22 +78,47 @@ runs:
         FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
       run: |
         set -u
-        args=(--repo . --project "$PROJECT" --base "$BASE" --candidate "$CANDIDATE" --out "$OUT" --json "$SUMMARY")
+        OUT_PATH="$WORKSPACE/$OUT"
+        SUMMARY_PATH="$WORKSPACE/$SUMMARY"
+        cd "$RELINK_HOME"
+        args=(--repo "$WORKSPACE" --project "$PROJECT" --base "$BASE" --candidate "$CANDIDATE" --out "$OUT_PATH" --json "$SUMMARY_PATH")
         if [ "$FAIL_ON_REGRESSION" = "true" ]; then
           args+=(--fail-on-regression)
         fi
         bun run src/cli.ts "${args[@]}"
-        echo "report=$OUT" >> "$GITHUB_OUTPUT"
-        if [ -f "$SUMMARY" ]; then
-          echo "regressions=$(jq -r '.regressions | length' "$SUMMARY")" >> "$GITHUB_OUTPUT"
+        echo "report=$OUT_PATH" >> "$GITHUB_OUTPUT"
+        if [ -f "$SUMMARY_PATH" ]; then
+          echo "regressions=$(jq -r '.regressions | length' "$SUMMARY_PATH")" >> "$GITHUB_OUTPUT"
         else
           echo "regressions=0" >> "$GITHUB_OUTPUT"
         fi
+
     - uses: actions/upload-artifact@v4
       if: always()
       with:
         name: relink-report
         path: |
-          ${{ inputs.out }}
-          ${{ inputs.json }}
+          ${{ github.workspace }}/${{ inputs.out }}
+          ${{ github.workspace }}/${{ inputs.json }}
         if-no-files-found: warn
+
+    - name: Comment the report on the pull request
+      if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPORT_PATH: ${{ github.workspace }}/${{ inputs.out }}
+      run: |
+        set -u
+        if [ ! -f "$REPORT_PATH" ]; then
+          exit 0
+        fi
+        COMMENT="$RUNNER_TEMP/relink-comment.md"
+        {
+          echo "<!-- relink-report -->"
+          cat "$REPORT_PATH"
+        } > "$COMMENT"
+        if ! gh pr comment "$PR_NUMBER" --body-file "$COMMENT" --edit-last >/dev/null 2>&1; then
+          gh pr comment "$PR_NUMBER" --body-file "$COMMENT"
+        fi

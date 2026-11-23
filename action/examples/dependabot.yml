@@ -1,0 +1,27 @@
+name: ReLink verification
+
+# Copy this file into .github/workflows/ of a Java/Spring repository.
+# It runs on dependency-update PRs and comments the verification matrix.
+# fail-on-regression is "false" during the trial: comment only, no merge blocking.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify:
+    if: startsWith(github.head_ref, 'dependabot/') || startsWith(github.head_ref, 'renovate/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: Aparajith24/ReLink/action@main
+        with:
+          project: .
+          base: ${{ github.event.pull_request.base.sha }}
+          candidate: ${{ github.event.pull_request.head.sha }}
+          fail-on-regression: "false"
