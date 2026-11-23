@@ -126,10 +126,11 @@ PY
 
   git -C "$dir" checkout -q -B eval/preexisting-ok eval/regression-ok
   python3 - "$ctl" <<'PY'
-import sys
+import re, sys
 p = sys.argv[1]; s = open(p).read()
-s = s.replace('    public String format() {\n',
-              '    public String format() {\n        if (Boolean.TRUE) { throw new IllegalStateException("pre-existing formatter failure"); }\n', 1)
+s = re.sub(r'\n(\s*)return new InvoiceFormatter\(\)\.format',
+           lambda m: '\n' + m.group(1) + 'if (Boolean.TRUE) { throw new IllegalStateException("pre-existing formatter failure"); }\n' + m.group(1) + 'return new InvoiceFormatter().format',
+           s, count=1)
 open(p, 'w').write(s)
 PY
   commit "$dir" "eval: pre-existing formatter failure" \
@@ -188,6 +189,32 @@ s = s.replace('<artifactId>parent-lib</artifactId>\n            <version>1.0</ve
 open(p, 'w').write(s)
 PY
   commit "$dir" "eval: upgrade parent-lib 1.1" pom.xml
+
+  git -C "$dir" checkout -q -B eval/ordinary-upgrade eval/regression-ok
+  python3 - "$dir/pom.xml" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+s = s.replace('<artifactId>parent-lib</artifactId>\n            <version>1.0</version>',
+              '<artifactId>parent-lib</artifactId>\n            <version>1.1</version>', 1)
+open(p, 'w').write(s)
+PY
+  commit "$dir" "eval: ordinary compatible upgrade parent-lib 1.1" pom.xml
+
+  git -C "$dir" checkout -q -B eval/preexisting-ok eval/regression-ok
+  python3 - "$ctl" <<'PY'
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+s = re.sub(r'\n(\s*)return new InvoiceFormatter\(\)\.format',
+           lambda m: '\n' + m.group(1) + 'if (Boolean.TRUE) { throw new IllegalStateException("pre-existing formatter failure"); }\n' + m.group(1) + 'return new InvoiceFormatter().format',
+           s, count=1)
+open(p, 'w').write(s)
+PY
+  mvn -q -B -f "$dir/pom.xml" spring-javaformat:apply >/dev/null 2>&1 || true
+  commit "$dir" "eval: pre-existing formatter failure" "src/main/java/$pkg/InvoiceFormatController.java"
+
+  git -C "$dir" checkout -q -B eval/preexisting-broken eval/preexisting-ok
+  add_dep "$dir/pom.xml" child-lib 2.0
+  commit "$dir" "eval: pre-existing failure plus child-lib 2.0" pom.xml
   git -C "$dir" checkout -q main
   echo "spring-petclinic branches ready"
 }
@@ -246,6 +273,31 @@ s = s.replace('<artifactId>parent-lib</artifactId>\n            <version>1.0</ve
 open(p, 'w').write(s)
 PY
   commit "$dir" "eval: upgrade parent-lib 1.1" pom.xml
+
+  git -C "$dir" checkout -q -B eval/ordinary-upgrade eval/regression-ok
+  python3 - "$dir/pom.xml" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+s = s.replace('<artifactId>parent-lib</artifactId>\n            <version>1.0</version>',
+              '<artifactId>parent-lib</artifactId>\n            <version>1.1</version>', 1)
+open(p, 'w').write(s)
+PY
+  commit "$dir" "eval: ordinary compatible upgrade parent-lib 1.1" pom.xml
+
+  git -C "$dir" checkout -q -B eval/preexisting-ok eval/regression-ok
+  python3 - "$ctl" <<'PY'
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+s = re.sub(r'\n(\s*)return new InvoiceFormatter\(\)\.format',
+           lambda m: '\n' + m.group(1) + 'if (Boolean.TRUE) { throw new IllegalStateException("pre-existing formatter failure"); }\n' + m.group(1) + 'return new InvoiceFormatter().format',
+           s, count=1)
+open(p, 'w').write(s)
+PY
+  commit "$dir" "eval: pre-existing formatter failure" "src/main/java/io/github/jhipster/sample/web/rest/InvoiceFormatResource.java"
+
+  git -C "$dir" checkout -q -B eval/preexisting-broken eval/preexisting-ok
+  add_dep "$dir/pom.xml" child-lib 2.0
+  commit "$dir" "eval: pre-existing failure plus child-lib 2.0" pom.xml
   git -C "$dir" checkout -q main
   echo "jhipster-sample-app branches ready"
 }

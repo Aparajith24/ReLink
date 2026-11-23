@@ -102,6 +102,7 @@ lines.push("");
 lines.push("Proven:");
 lines.push("");
 lines.push("- Route discovery, handler mapping and reachability run on three unfamiliar Spring codebases with zero hardcoded endpoints.");
+lines.push("- All five experiments completed on all three external repositories (Experiment 5 is derived from the Experiment 3 run: the affected route had no test references).");
 lines.push("- A dependency upgrade that keeps `mvn test` green (79/79 PetClinic, 10/10 TestingRepository) is caught as a runtime regression on the affected route.");
 lines.push("- Pre-existing failures are not attributed to the upgrade.");
 lines.push("- Unresolvable framework calls are surfaced as `unknown`, not silently treated as safe.");
@@ -109,7 +110,8 @@ lines.push("- Unverifiable routes (non-GET, path variables) are reported with re
 lines.push("");
 lines.push("Not proven:");
 lines.push("");
-lines.push("- Experiments 2, 4 and 5 were not run per external repo; only Experiment 1 and one controlled regression per repo.");
+lines.push("- Regressions are controlled local fixtures; no historical Snyk/Dependabot PR was ingested.");
+lines.push("- Experiment 5 has no separate execution: it records that the affected route was not covered by existing tests.");
 lines.push("- Generated JUnit regression tests still only support `public static` methods with a single String argument; Spring routes rely on HTTP verification.");
 lines.push("- Extracting a valid request body for POST/PUT routes is not implemented.");
 lines.push("- Multi-module reactors are not analysed.");
