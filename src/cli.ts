@@ -93,11 +93,12 @@ function testBadge(
 }
 
 function renderReport(summary: RunSummary): string {
-  const { analysis, impact, probe, baseline, candidate, remediated, reachability, coverage, changedCoverage } =
+  const { analysis, impact, probe, baseline, candidate, remediated, reachability, coverage, changedCoverage, ecosystem } =
     summary;
   const lines: string[] = [];
 
   lines.push("# Git Baseline-vs-Candidate Java/Maven Upgrade Verification Report");
+  lines.push(`- **Project type:** ${ecosystem === "node" ? "Node (package.json)" : "Maven"}`);
   lines.push(`- **Baseline:** \`${baseline.gitRef}\` (\`${baseline.commitSha}\`)`);
   lines.push(`- **Candidate:** \`${candidate.gitRef}\` (\`${candidate.commitSha}\`)`);
   if (remediated) {
@@ -141,7 +142,11 @@ function renderReport(summary: RunSummary): string {
   lines.push("");
 
   // Section 3: Bytecode linkage
-  lines.push("## 3. Bytecode Linkage Analysis (`mvn dependency:tree` + `javap`)");
+  lines.push(
+    ecosystem === "node"
+      ? "## 3. Dependency Change Analysis (`package.json`)"
+      : "## 3. Bytecode Linkage Analysis (`mvn dependency:tree` + `javap`)"
+  );
   if (impact.changes.length === 0) {
     lines.push("- No dependency version changes detected.");
   } else {
@@ -158,12 +163,20 @@ function renderReport(summary: RunSummary): string {
       `- **Broken reference:** \`${issue.callerJar}\` (\`${issue.callerClass}\`) invokes \`${issue.missingMethodDescriptor}\`, absent from \`${issue.targetJar}\`.`
     );
   }
-  if (impact.bytecodeLinkageIssues.length === 0) {
+  if (ecosystem === "maven" && impact.bytecodeLinkageIssues.length === 0) {
     lines.push("- No broken method descriptors detected in the scanned JAR pair.");
+  }
+  if (ecosystem === "node") {
+    lines.push("- Verification is test-level for Node projects: install, test, compare.");
   }
   lines.push("");
 
   // Section 3b: Spring reachability and coverage correlation
+  if (ecosystem === "node") {
+    lines.push("## 3b. Runtime Reachability");
+    lines.push("- Not available for Node projects yet: route discovery and coverage correlation are Maven/Spring only.");
+    lines.push("");
+  } else {
   lines.push("## 3b. Spring Route Reachability & Test Coverage Correlation");
   lines.push(
     `- JaCoCo: ${coverage.ok ? "ok" : "unavailable"} (${coverage.coveredMethodCount} covered methods across ${coverage.classCount} classes)${coverage.note ? ` — ${coverage.note}` : ""}`
@@ -176,7 +189,10 @@ function renderReport(summary: RunSummary): string {
     const percent = Math.round((verifiableCount / reachability.length) * 100);
     lines.push(`- Verifiable routes: **${verifiableCount}/${reachability.length} (${percent}%)**`);
   }
-  if (reachability.length === 0) {
+  }
+  if (ecosystem === "node") {
+    // Node projects have no route graph yet.
+  } else if (reachability.length === 0) {
     lines.push("- No Spring MVC routes discovered (non-Spring app or no controllers).");
   } else {
     lines.push("");
@@ -197,7 +213,11 @@ function renderReport(summary: RunSummary): string {
   lines.push("");
 
   // Section 4: Execution matrix
-  lines.push("## 4. Execution Matrix (existing tests → auto-generated tests → live HTTP)");
+  lines.push(
+    ecosystem === "node"
+      ? "## 4. Execution Matrix (existing tests)"
+      : "## 4. Execution Matrix (existing tests → auto-generated tests → live HTTP)"
+  );
   const header = [
     "Check",
     `Baseline (\`${baseline.commitSha}\`)`,
@@ -212,20 +232,22 @@ function renderReport(summary: RunSummary): string {
   lines.push(`| ${align.join(" | ")} |`);
 
   const existingRow = [
-    "Existing `mvn test`",
+    ecosystem === "node" ? "Existing `npm test`" : "Existing `mvn test`",
     testBadge(baseline.existing, baseline.buildOk),
     testBadge(candidate.existing, candidate.buildOk),
   ];
   if (remediated) existingRow.push(testBadge(remediated.existing, remediated.buildOk));
   lines.push(`| ${existingRow.join(" | ")} |`);
 
-  const generatedRow = [
-    "Auto-generated JUnit regression",
-    testBadge(baseline.generated),
-    testBadge(candidate.generated),
-  ];
-  if (remediated) generatedRow.push(testBadge(remediated.generated));
-  lines.push(`| ${generatedRow.join(" | ")} |`);
+  if (ecosystem === "maven") {
+    const generatedRow = [
+      "Auto-generated JUnit regression",
+      testBadge(baseline.generated),
+      testBadge(candidate.generated),
+    ];
+    if (remediated) generatedRow.push(testBadge(remediated.generated));
+    lines.push(`| ${generatedRow.join(" | ")} |`);
+  }
 
   for (const route of summary.probeRoutes) {
     const key = `${route.httpMethod} ${route.path}`;
@@ -259,6 +281,13 @@ function renderReport(summary: RunSummary): string {
   if (baseline.existing.failed > 0) {
     evidence.push(
       `- **Baseline tests already failing:** ${baseline.existing.failed}/${baseline.existing.total} (pre-existing)`
+    );
+  }
+  if (candidate.existing.failed > baseline.existing.failed) {
+    evidence.push(
+      `- **Existing tests regressed on candidate:** ${candidate.existing.failed} failed vs ${baseline.existing.failed} on baseline${
+        candidate.existing.failureText ? ` — \`${candidate.existing.failureText}\`` : ""
+      }`
     );
   }
   if (candidate.generated && candidate.generated.failed > 0) {
@@ -300,6 +329,11 @@ function renderReport(summary: RunSummary): string {
 function collectRegressions(summary: RunSummary): string[] {
   const regressions: string[] = [];
   if (!summary.candidate.buildOk) regressions.push("candidate build failed");
+  if (summary.candidate.existing.failed > summary.baseline.existing.failed) {
+    regressions.push(
+      `existing tests regressed: ${summary.candidate.existing.failed} failed vs ${summary.baseline.existing.failed} on baseline`
+    );
+  }
   if (summary.candidate.generated && summary.candidate.generated.failed > 0) {
     regressions.push(
       `generated regression test failed: ${summary.candidate.generated.failureText ?? "unknown"}`
@@ -339,6 +373,7 @@ function summaryJson(
 ) {
   const verifiable = summary.reachability.filter((route) => route.verifiable).length;
   return {
+    ecosystem: summary.ecosystem,
     baseRef: summary.baseline.gitRef,
     candidateRef: summary.candidate.gitRef,
     remediatedRef: summary.remediated?.gitRef ?? null,
@@ -366,7 +401,34 @@ function summaryJson(
   };
 }
 
+function printUsage() {
+  console.log(`ReLink — verifies dependency upgrades against real execution
+
+Usage:
+  bun run src/cli.ts --repo <path> --project <subpath> --base <ref> --candidate <ref> [options]
+
+Options:
+  --out <path>            Markdown report (default docs/JAVA_UPGRADE_VERIFICATION_REPORT.md)
+  --json <path>           Machine-readable summary
+  --fail-on-regression    Exit 1 when build, tests or a probed route regress
+  --module a,b            Maven reactor modules to verify
+  --test-filter PATTERN   Maven Surefire test filter
+  --no-linkage            Skip the JAR linkage scan (recommended for large reactors)
+  --remediate             Try newer parent versions and re-verify (Maven only)
+  --help                  Show this message
+
+Examples:
+  Maven:  bun run src/cli.ts --repo . --project . --base origin/main --candidate HEAD --fail-on-regression
+  Reactor: bun run src/cli.ts --repo . --project . --module service --test-filter MyTest --no-linkage
+  Node:   bun run src/cli.ts --repo . --project . --base origin/main --candidate HEAD --fail-on-regression
+`);
+}
+
 async function main() {
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    printUsage();
+    return;
+  }
   const args = parseArgs(process.argv.slice(2));
   const failOnRegression = process.argv.includes("--fail-on-regression");
   const remediate = process.argv.includes("--remediate");
@@ -404,7 +466,7 @@ async function main() {
 
     const regressions = collectRegressions(summary);
     let remediation: RemediationAttempt[] = [];
-    if (remediate && regressions.length > 0) {
+    if (remediate && regressions.length > 0 && summary.ecosystem === "maven") {
       console.log("3. Attempting parent-version remediation with re-verification...");
       remediation = await attemptRemediation({
         engine,

@@ -27,6 +27,12 @@ import {
 import { CoverageReport, runJacoco } from "./jacoco.js";
 import { deriveRequestsFromTests } from "./request-derivation.js";
 import { detectLayout, findSurefireReports, moduleDirs } from "./project-layout.js";
+import {
+  diffNodeDependencies,
+  installAndTest,
+  isNodeProject,
+  readPackageJson,
+} from "./node-adapter.js";
 
 export interface GoldenValue {
   methodName: string;
@@ -68,6 +74,7 @@ export interface BaselineProbe {
 }
 
 export interface RunSummary {
+  ecosystem: "maven" | "node";
   probeRoutes: DiscoveredRoute[];
   impact: UpgradeImpactReport;
   analysis: SourceAnalysis;
@@ -623,11 +630,115 @@ export class JavaUpgradeVerificationEngine {
     return jars;
   }
 
+  private async runNode(
+    base: string,
+    candidate: string,
+    remediated?: string
+  ): Promise<RunSummary> {
+    const runRef = (ref: string): Promise<RefVerifyResult> =>
+      this.withWorktree(ref, ({ projectDir, commitSha }) => {
+        const result = installAndTest(projectDir);
+        return {
+          gitRef: ref,
+          commitSha,
+          buildOk: result.buildOk,
+          existing: result.tests,
+          generated: null,
+          http: [],
+          dependencyGraph: [],
+        };
+      });
+
+    const baseline = await runRef(base);
+    const candidateResult = await runRef(candidate);
+    const remediatedResult = remediated ? await runRef(remediated) : undefined;
+
+    const packageJsonPath = this.projectSubpath === "." ? "package.json" : `${this.projectSubpath}/package.json`;
+    const readAtRef = (ref: string) => {
+      try {
+        return JSON.parse(
+          execFileSync("git", ["show", `${ref}:${packageJsonPath}`], {
+            cwd: this.repoRoot,
+            encoding: "utf8",
+          })
+        ) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    };
+
+    const nodeChanges = diffNodeDependencies(readAtRef(base), readAtRef(candidate));
+    const impact: UpgradeImpactReport = {
+      changes: nodeChanges.map((change) => ({
+        groupId: "npm",
+        artifactId: change.name,
+        oldVersion: change.from,
+        newVersion: change.to,
+        isTransitive: false,
+        parentDirectArtifact: null,
+      })),
+      bytecodeLinkageIssues: [],
+    };
+
+    const emptyAnalysis: SourceAnalysis = {
+      mainClass: null,
+      callSites: [],
+      uncoveredCallSites: [],
+      routes: [],
+      uncoveredRoutes: [],
+      stats: {
+        mainJavaFiles: 0,
+        testJavaFiles: 0,
+        classes: 0,
+        methods: 0,
+        httpRoutes: 0,
+        existingTests: 0,
+        springBoot: false,
+      },
+    };
+
+    return {
+      ecosystem: "node",
+      probeRoutes: [],
+      impact,
+      analysis: emptyAnalysis,
+      namespaces: { packages: [], simpleClassNames: [] },
+      reachability: [],
+      changedCoverage: {
+        referencingMethods: 0,
+        coveredReferencingMethods: 0,
+        referencingClasses: 0,
+      },
+      coverage: {
+        ok: false,
+        covered: new Set<string>(),
+        coveredMethodCount: 0,
+        classCount: 0,
+        note: "Node project: test-level verification",
+      },
+      probe: {
+        buildOk: baseline.buildOk,
+        existing: baseline.existing,
+        probePassed: true,
+        probeFailureText: null,
+        goldens: [],
+        httpGoldens: new Map<string, number>(),
+      },
+      baseline,
+      candidate: candidateResult,
+      remediated: remediatedResult,
+    };
+  }
+
   async run(
     base: string,
     candidate: string,
     remediated?: string
   ): Promise<RunSummary> {
+    const nodeProject = await this.withWorktree(base, ({ projectDir }) =>
+      isNodeProject(projectDir)
+    );
+    if (nodeProject) return this.runNode(base, candidate, remediated);
     const baseGraph = await this.getGraph(base);
     const candGraph = await this.getGraph(candidate);
     const impact = this.adapter.analyzeUpgradeImpact(baseGraph, candGraph, {
@@ -680,6 +791,7 @@ export class JavaUpgradeVerificationEngine {
       : undefined;
 
     return {
+      ecosystem: "maven",
       probeRoutes,
       impact,
       analysis,

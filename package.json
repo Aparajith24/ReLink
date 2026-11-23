@@ -1,14 +1,15 @@
 {
   "name": "relink",
   "version": "0.1.0",
-  "description": "ReLink — verified dependency upgrades for Java/Maven services",
+  "description": "ReLink \u2014 verified dependency upgrades for Java/Maven services",
   "type": "module",
   "scripts": {
     "verify": "bun run src/cli.ts",
     "fixtures:setup": "bash scripts/setup-fixtures.sh",
     "benchmark:setup": "bash scripts/benchmark-setup.sh",
     "benchmark": "bun run scripts/benchmark-v2.ts",
-    "benchmark:report": "bun run scripts/report-v2.ts"
+    "benchmark:report": "bun run scripts/report-v2.ts",
+    "relink": "bun run src/cli.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

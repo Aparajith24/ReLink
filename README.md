@@ -64,6 +64,28 @@ tests, 0 failed probes.
 
 ---
 
+### Use it on your project
+
+```bash
+bun install
+bun run relink --repo /path/to/repo --project . \
+  --base origin/main --candidate HEAD \
+  --out relink-report.md --json relink-summary.json \
+  --fail-on-regression
+```
+
+- **Maven, single module:** the command above.
+- **Maven reactor:** add `--module <module>` and, for large reactors, `--no-linkage` (and optionally `--test-filter <Class>`).
+- **Node (npm/pnpm/yarn/bun):** the same command; ReLink detects `package.json`, installs with the project's lockfile, runs the test script, and compares baseline vs candidate.
+- **Exit code:** `0` clean, `1` when the candidate build fails, tests regress, or a probed route changes.
+
+| Ecosystem | Build | Tests | Route reachability | HTTP probes | Parent remediation |
+| --- | --- | --- | --- | --- | --- |
+| Maven / Spring | yes | yes | yes | yes | yes |
+| Node | yes | yes | no | no | no |
+
+Supported Node test reporters: Vitest, Jest, `node:test`.
+
 ## 90-Second Demo Script
 
 ```bash
@@ -131,7 +153,8 @@ Why `mvn test` is green on the candidate: `javac` only compiles application sour
 - **Linkage depth:** direct parent JARs against their upgraded child JARs (1 hop).
 - **Service startup:** assumes `java -cp <classpath> <mainClass> <port>` (or Spring Boot `--server.port`), and no Docker/Testcontainers services.
 - **Remediation scope:** parent-version bumps only; no arbitrary code patches, no automatic merge.
-- **Not built:** historical Snyk/Dependabot PR ingestion, Node/Python adapters, AI diagnosis.
+- **Node coverage:** test-level only; no route graph, HTTP probes or remediation.
+- **Not built:** historical Snyk/Dependabot PR ingestion, Python/Go/Rust adapters, AI diagnosis.
 
 ## Roadmap (not built)
 
