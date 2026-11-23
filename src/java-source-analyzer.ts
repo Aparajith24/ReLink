@@ -36,6 +36,15 @@ export interface SourceAnalysis {
   uncoveredCallSites: CallSite[];
   routes: DiscoveredRoute[];
   uncoveredRoutes: DiscoveredRoute[];
+  stats: {
+    mainJavaFiles: number;
+    testJavaFiles: number;
+    classes: number;
+    methods: number;
+    httpRoutes: number;
+    existingTests: number;
+    springBoot: boolean;
+  };
 }
 
 function walkJavaFiles(root: string): string[] {
@@ -250,14 +259,42 @@ function routeFromJavaServer(
     });
   }
 
-  const springRegex =
-    /@(Get|Post)Mapping\s*\(\s*(?:value\s*=\s*|path\s*=\s*)?"([^"]+)"/g;
+  const baseMatch = /@RequestMapping\s*\(\s*(?:value\s*=\s*|path\s*=\s*)?"([^"]*)"/.exec(
+    source
+  );
+  const basePath = baseMatch ? baseMatch[1].replace(/\/+$/, "") : "";
+
+  const springRegex = /@(Get|Post|Put|Delete|Request)Mapping\b\s*(?:\(([^)]*)\))?/g;
   while ((match = springRegex.exec(source)) !== null) {
-    routes.push({
-      path: match[2],
-      httpMethod: match[1] === "Post" ? "POST" : "GET",
-      handlerMethod: null,
-    });
+    const remainder = source.slice(match.index + match[0].length);
+    if (/^\s*(?:public\s+|protected\s+|private\s+|final\s+|abstract\s+|static\s+)*class\b/.test(remainder)) {
+      continue;
+    }
+
+    const kind = match[1];
+    const args = match[2] ?? "";
+    const pathMatch = /(?:value\s*=\s*|path\s*=\s*)?"([^"]*)"/.exec(args);
+    const subPath = pathMatch ? pathMatch[1] : "";
+    const combined = `${basePath}${subPath === "" || subPath.startsWith("/") ? subPath : `/${subPath}`}`;
+    const routePath = combined === "" ? "/" : combined;
+
+    let httpMethod: "GET" | "POST" = kind === "Post" ? "POST" : "GET";
+    if (kind === "Request") {
+      const methodMatch = /RequestMethod\.(GET|POST|PUT|DELETE|PATCH)/.exec(args);
+      httpMethod = methodMatch?.[1] === "POST" ? "POST" : "GET";
+    }
+
+    const decl = /(?:public|protected|private)\s+[\w<>\[\], ?.$]+\s+(\w+)\s*\(/.exec(
+      remainder.slice(0, 600)
+    );
+
+    if (!routes.some((r) => r.path === routePath && r.httpMethod === httpMethod)) {
+      routes.push({
+        path: routePath,
+        httpMethod,
+        handlerMethod: decl ? decl[1] : null,
+      });
+    }
   }
 
   return routes;
@@ -347,11 +384,26 @@ export function analyzeJavaSources(
     (route) => route.handlerMethod !== null && uncoveredMethodNames.has(route.handlerMethod)
   );
 
+  const pomPath = path.join(projectDir, "pom.xml");
+  const pomSource = fs.existsSync(pomPath) ? fs.readFileSync(pomPath, "utf8") : "";
+  const allMainSource = mainFiles.map((f) => fs.readFileSync(f, "utf8")).join("\n");
+
   return {
     mainClass,
     callSites,
     uncoveredCallSites,
     routes,
     uncoveredRoutes,
+    stats: {
+      mainJavaFiles: mainFiles.length,
+      testJavaFiles: testFiles.length,
+      classes: mainFiles.length,
+      methods: mainFiles.reduce((acc, f) => acc + parseMethods(fs.readFileSync(f, "utf8")).length, 0),
+      httpRoutes: routes.length,
+      existingTests: (testSource.match(/@Test\b/g) ?? []).length,
+      springBoot:
+        allMainSource.includes("@SpringBootApplication") ||
+        pomSource.includes("spring-boot-starter"),
+    },
   };
 }
