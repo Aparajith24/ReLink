@@ -13,7 +13,7 @@ structure therefore decide eligibility before any PR is run.
 | 1 | harvard-lil/js-wacz #41 | npm | — | No | JavaScript |
 | 2 | openai/openai-node #3418 | npm | — | No | TypeScript |
 | 3 | PostHog/posthog-react-native #5244 | npm | — | No | React Native |
-| 4 | ArcadeData/arcadedb #2808 | Maven | multi (engine, network, grpc, server, …) | No | multi-module; Java 21 |
+| 4 | ArcadeData/arcadedb #2808 | Maven | multi (engine, network, grpc, server, …) | **Yes** (`--module gremlin`) | validated; two-phase reactor runner |
 | 5 | w3cj/create-typescript-app #1489 | pnpm | — | No | TypeScript |
 | 6 | AxonFramework/AxonFramework #1654 | Maven | multi | No | multi-module; PR is hibernate-validator 6→7 (2020) |
 | 7 | actix/actix-web #554 | Cargo | — | No | Rust |
@@ -44,6 +44,34 @@ ParentExiter.java:[507,73] cannot find symbol
   symbol:   variable isExpr
   location: class org.eclipse.jdt.internal.compiler.ast.CaseStatement
 ```
+
+## ArcadeDB #2808 — automated reactor run
+
+Command:
+
+```bash
+bun run src/cli.ts --repo ~/relink-bench/arcadedb --project . --module gremlin \
+  --test-filter GremlinTest --no-linkage \
+  --base b373330cbec3173869448694e67952c097bb3a69 \
+  --candidate 603aa1cacba5973807d36460d5920f57b2b9c388 \
+  --out /tmp/arcadedb.md
+```
+
+Reactors use two phases: install dependencies with `-DskipTests`, then test only the
+selected module. Without that, `-pl gremlin -am test` spends 15+ minutes in upstream
+module suites.
+
+| State | Result |
+| --- | --- |
+| Baseline `b373330` | `GremlinTest` 20 tests, 0 errors (1 skipped) |
+| Candidate `603aa1c` (PR head / repaired) | `GremlinTest` 20 tests, **2 errors** — Gremlin parser rejects two queries |
+| Upgrade only (`gremlin 3.7.4 → 3.8.0`, no source fix) | compile failure (`GremlinTypeErrorException`) |
+
+The merged "repaired" head fails two Gremlin parser tests in this environment while the
+baseline passes the same selection. Either the PR's repair is incomplete for those queries or
+upstream CI does not execute this selection. Consequence: ArcadeDB #2808 is **not** a clean
+repaired-PASS case; it is excluded from the ground-truth set until upstream CI configuration
+is understood.
 
 ## What this case measures for ReLink
 

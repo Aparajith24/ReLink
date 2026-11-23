@@ -169,21 +169,66 @@ export class JavaUpgradeVerificationEngine {
     }
   }
 
-  private runMvn(projectDir: string, extraArgs: string[]): boolean {
-    const scope = this.modules?.length ? ["-pl", this.modules.join(","), "-am"] : [];
-    const filter = this.testFilter
-      ? [`-Dtest=${this.testFilter}`, "-Dsurefire.failIfNoSpecifiedTests=false"]
-      : [];
+  private mvn(projectDir: string, args: string[]): boolean {
     try {
-      execFileSync("mvn", ["-f", path.join(projectDir, "pom.xml"), ...scope, ...filter, ...extraArgs, "-q"], {
+      execFileSync("mvn", ["-f", path.join(projectDir, "pom.xml"), ...args, "-q"], {
         stdio: "pipe",
         cwd: projectDir,
       });
       return true;
     } catch {
-      // Surefire test failures exit non-zero (reports still exist) — build errors don't.
       return false;
     }
+  }
+
+  private runMvn(projectDir: string, extraArgs: string[]): boolean {
+    const scope = this.modules?.length ? ["-pl", this.modules.join(","), "-am"] : [];
+    const filter = this.testFilter
+      ? [`-Dtest=${this.testFilter}`, "-Dsurefire.failIfNoSpecifiedTests=false"]
+      : [];
+    return this.mvn(projectDir, [...scope, ...filter, ...extraArgs]);
+  }
+
+  /**
+   * Runs tests for a project. Reactors use two phases: install upstream modules
+   * with -DskipTests, then test only the selected modules. Running `-am test` would
+   * execute every dependency module's suite and make verification impractical.
+   */
+  private runTests(projectDir: string): {
+    buildOk: boolean;
+    mvnOk: boolean;
+    reports: SurefireClassResult[];
+  } {
+    const layout = detectLayout(projectDir);
+    const scoped =
+      layout.multiModule && this.modules && this.modules.length > 0
+        ? this.modules.join(",")
+        : null;
+
+    if (!scoped) {
+      const mvnOk = this.runMvn(projectDir, ["test"]);
+      const reports = parseSurefire(projectDir);
+      // A test failure leaves Surefire reports behind; a compile failure does not.
+      return { buildOk: mvnOk || reports.length > 0, mvnOk, reports };
+    }
+
+    const filter = this.testFilter
+      ? [`-Dtest=${this.testFilter}`, "-Dsurefire.failIfNoSpecifiedTests=false"]
+      : [];
+
+    const installOk = this.mvn(projectDir, [
+      "-pl",
+      scoped,
+      "-am",
+      "-DskipTests",
+      "install",
+    ]);
+    if (!installOk) {
+      return { buildOk: false, mvnOk: false, reports: [] };
+    }
+
+    const mvnOk = this.mvn(projectDir, ["-pl", scoped, ...filter, "test"]);
+    return { buildOk: true, mvnOk, reports: parseSurefire(projectDir) };
   }
 
   private buildRuntimeClasspath(projectDir: string, mainClass?: string): string {
@@ -342,10 +387,8 @@ export class JavaUpgradeVerificationEngine {
 
   async runExistingTests(ref: string): Promise<TestSummary> {
     return this.withWorktree(ref, ({ projectDir }) => {
-      this.runMvn(projectDir, ["test"]);
-      return summarize(
-        parseSurefire(projectDir).filter((r) => !r.className.includes("GeneratedUpgrade"))
-      );
+      const { reports } = this.runTests(projectDir);
+      return summarize(reports.filter((r) => !r.className.includes("GeneratedUpgrade")));
     });
   }
 
@@ -361,10 +404,7 @@ export class JavaUpgradeVerificationEngine {
     probeRoutes: DiscoveredRoute[]
   ): Promise<BaselineProbe> {
     return this.withWorktree(ref, async ({ projectDir }) => {
-      const mvnOk = this.runMvn(projectDir, ["test"]);
-      const allReports = parseSurefire(projectDir);
-      // Test failures still produce Surefire reports; only a compile/build failure produces none.
-      const buildOk = mvnOk || allReports.length > 0;
+      const { buildOk, reports: allReports } = this.runTests(projectDir);
       const existing = summarize(
         allReports.filter((r) => !r.className.includes("GeneratedUpgrade"))
       );
@@ -451,10 +491,7 @@ export class JavaUpgradeVerificationEngine {
         this.writeTestSource(projectDir, test.className, test.source);
       }
 
-      const mvnOk = this.runMvn(projectDir, ["test"]);
-      const allResults = parseSurefire(projectDir);
-      // A test failure leaves reports behind; a compile failure does not.
-      const buildOk = mvnOk || allResults.length > 0;
+      const { buildOk, reports: allResults } = this.runTests(projectDir);
       const existing = summarize(
         allResults.filter((r) => !r.className.includes("GeneratedUpgrade"))
       );

@@ -246,6 +246,21 @@ function renderReport(summary: RunSummary): string {
   // Section 5: Evidence
   lines.push("## 5. Failure Evidence Caught Before Merge");
   const evidence: string[] = [];
+  if (!candidate.buildOk) {
+    evidence.push("- **Candidate build failed** (no Surefire reports were produced).");
+  }
+  if (candidate.existing.failed > 0) {
+    evidence.push(
+      `- **Existing tests failed on candidate:** ${candidate.existing.failed}/${candidate.existing.total}${
+        candidate.existing.failureText ? ` — \`${candidate.existing.failureText}\`` : ""
+      }`
+    );
+  }
+  if (baseline.existing.failed > 0) {
+    evidence.push(
+      `- **Baseline tests already failing:** ${baseline.existing.failed}/${baseline.existing.total} (pre-existing)`
+    );
+  }
   if (candidate.generated && candidate.generated.failed > 0) {
     evidence.push(
       `- **Generated JUnit test failed on candidate:** \`${candidate.generated.failureText ?? "assertion/error"}\``
