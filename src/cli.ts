@@ -405,7 +405,9 @@ function printUsage() {
   console.log(`ReLink — verifies dependency upgrades against real execution
 
 Usage:
-  bun run src/cli.ts --repo <path> --project <subpath> --base <ref> --candidate <ref> [options]
+  relink --repo <path> --project <subpath> --base <ref> --candidate <ref> [options]
+
+  (from a checkout: bun run src/cli.ts ...)
 
 Options:
   --out <path>            Markdown report (default docs/JAVA_UPGRADE_VERIFICATION_REPORT.md)

@@ -86,6 +86,38 @@ bun run relink --repo /path/to/repo --project . \
 
 Supported Node test reporters: Vitest, Jest, `node:test`.
 
+## Packaging
+
+**npm**
+
+```bash
+bun run build:npm        # bundles .ts -> dist/cli.js with a Node shebang
+npm pack                 # produces relink-0.1.0.tgz
+npm i -g ./relink-0.1.0.tgz
+relink --help
+```
+
+The package ships `dist/`, `tools/` (the ASM indexer source) and the README. Node 18+ is required.
+
+**Maven plugin (JAR)**
+
+```bash
+mvn -f maven-plugin/pom.xml install
+
+mvn com.relink:relink-maven-plugin:0.1.0:verify \
+  -Drelink.base=origin/main \
+  -Drelink.candidate=HEAD \
+  -Drelink.failOnRegression=true
+```
+
+The plugin runs the ReLink CLI and fails the build on a regression, writing
+`target/relink-report.md` and `target/relink-summary.json`. Resolve the CLI from one of:
+
+- `-Drelink.command="npx --yes relink"` (default, once published)
+- `-Drelink.command="node /abs/path/to/dist/cli.js"` (local build)
+
+Node 18+ is required; the JAR is a wrapper, not a standalone verifier.
+
 ## 90-Second Demo Script
 
 ```bash
