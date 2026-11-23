@@ -11,6 +11,8 @@ function parseArgs(argv: string[]) {
     repo: ".",
     out: "docs/JAVA_UPGRADE_VERIFICATION_REPORT.md",
     json: "",
+    module: "",
+    testFilter: "",
     base: "main",
     candidate: "snyk/upgrade-snakeyaml-2.2",
     remediated: "fix/upgrade-jackson-yaml-2.15.4",
@@ -359,7 +361,15 @@ async function main() {
   const reportPath = path.resolve(args.out);
 
   try {
-    const engine = new JavaUpgradeVerificationEngine(targetRepoRoot, args.project);
+    const moduleSelection = args.module
+      ? args.module.split(",").map((entry) => entry.trim()).filter(Boolean)
+      : undefined;
+    const engine = new JavaUpgradeVerificationEngine(
+      targetRepoRoot,
+      args.project,
+      moduleSelection,
+      args.testFilter || undefined
+    );
 
     console.log(`1. Diffing Maven dependency graphs for [${args.base}] vs [${args.candidate}]...`);
     console.log(`2. Extracting JAR namespaces and auto-discovering uncovered call sites...`);

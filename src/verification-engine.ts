@@ -26,6 +26,7 @@ import {
 } from "./spring-graph.js";
 import { CoverageReport, runJacoco } from "./jacoco.js";
 import { deriveRequestsFromTests } from "./request-derivation.js";
+import { detectLayout, findSurefireReports, moduleDirs } from "./project-layout.js";
 
 export interface GoldenValue {
   methodName: string;
@@ -96,14 +97,13 @@ function summarize(results: SurefireClassResult[]): TestSummary {
 }
 
 function parseSurefire(projectDir: string): SurefireClassResult[] {
-  const reportsDir = path.join(projectDir, "target", "surefire-reports");
-  if (!fs.existsSync(reportsDir)) return [];
-
+  const reportFiles = findSurefireReports(projectDir);
   const results: SurefireClassResult[] = [];
-  for (const file of fs.readdirSync(reportsDir)) {
+  for (const reportPath of reportFiles) {
+    const file = path.basename(reportPath);
     if (!file.startsWith("TEST-") || !file.endsWith(".xml")) continue;
     const className = file.slice("TEST-".length, -".xml".length);
-    const xml = fs.readFileSync(path.join(reportsDir, file), "utf8");
+    const xml = fs.readFileSync(reportPath, "utf8");
 
     const testsMatch = /\btests="(\d+)"/.exec(xml);
     const failuresMatch = /\bfailures="(\d+)"/.exec(xml);
@@ -138,7 +138,9 @@ export class JavaUpgradeVerificationEngine {
 
   constructor(
     private repoRoot: string,
-    private projectSubpath: string
+    private projectSubpath: string,
+    private modules?: string[],
+    private testFilter?: string
   ) {}
 
   private async withWorktree<T>(
@@ -167,8 +169,12 @@ export class JavaUpgradeVerificationEngine {
   }
 
   private runMvn(projectDir: string, extraArgs: string[]): boolean {
+    const scope = this.modules?.length ? ["-pl", this.modules.join(","), "-am"] : [];
+    const filter = this.testFilter
+      ? [`-Dtest=${this.testFilter}`, "-Dsurefire.failIfNoSpecifiedTests=false"]
+      : [];
     try {
-      execFileSync("mvn", ["-f", path.join(projectDir, "pom.xml"), ...extraArgs, "-q"], {
+      execFileSync("mvn", ["-f", path.join(projectDir, "pom.xml"), ...scope, ...filter, ...extraArgs, "-q"], {
         stdio: "pipe",
         cwd: projectDir,
       });
@@ -179,11 +185,32 @@ export class JavaUpgradeVerificationEngine {
     }
   }
 
-  private buildRuntimeClasspath(projectDir: string): string {
-    const cpFile = path.join(projectDir, "target", "classpath.txt");
-    this.runMvn(projectDir, ["dependency:build-classpath", `-Dmdep.outputFile=${cpFile}`]);
-    const deps = fs.readFileSync(cpFile, "utf8").trim();
-    return `${path.join(projectDir, "target", "classes")}:${deps}`;
+  private buildRuntimeClasspath(projectDir: string, mainClass?: string): string {
+    const layout = detectLayout(projectDir);
+    if (!layout.multiModule) {
+      const cpFile = path.join(projectDir, "target", "classpath.txt");
+      this.runMvn(projectDir, ["dependency:build-classpath", `-Dmdep.outputFile=${cpFile}`]);
+      const deps = fs.readFileSync(cpFile, "utf8").trim();
+      return `${path.join(projectDir, "target", "classes")}:${deps}`;
+    }
+
+    const classDirs = moduleDirs(layout, this.modules)
+      .map((dir) => path.join(dir, "target", "classes"))
+      .filter((dir) => fs.existsSync(dir));
+    const classRel = mainClass ? `${mainClass.replace(/\./g, "/")}.class` : null;
+    const bootDir =
+      (classRel && classDirs.find((dir) => fs.existsSync(path.join(dir, classRel)))) ||
+      classDirs[0];
+    if (!bootDir) return classDirs.join(":");
+
+    const moduleDir = path.dirname(path.dirname(bootDir));
+    this.runMvn(projectDir, [
+      "dependency:build-classpath",
+      "-Dmdep.outputFile=target/classpath.txt",
+    ]);
+    const cpFile = path.join(moduleDir, "target", "classpath.txt");
+    const deps = fs.existsSync(cpFile) ? fs.readFileSync(cpFile, "utf8").trim() : "";
+    return `${classDirs.join(":")}${deps ? ":" + deps : ""}`;
   }
 
   private writeTestSource(projectDir: string, className: string, source: string): void {
@@ -206,7 +233,7 @@ export class JavaUpgradeVerificationEngine {
     const statuses = new Map<string, number>();
     if (routes.length === 0) return { booted: true, results, statuses };
 
-    const classpath = this.buildRuntimeClasspath(projectDir);
+    const classpath = this.buildRuntimeClasspath(projectDir, mainClass);
     const launchArgs = springBoot
       ? [
           "-cp",
@@ -308,7 +335,7 @@ export class JavaUpgradeVerificationEngine {
   async inspect(ref: string): Promise<{ graph: MavenNode[]; analysis: SourceAnalysis }> {
     return this.withWorktree(ref, ({ projectDir }) => ({
       graph: this.adapter.resolveDependencyGraph(projectDir),
-      analysis: analyzeJavaSources(projectDir, { packages: [], simpleClassNames: [] }),
+      analysis: this.analyzeProject(projectDir, { packages: [], simpleClassNames: [] }),
     }));
   }
 
@@ -333,14 +360,17 @@ export class JavaUpgradeVerificationEngine {
     probeRoutes: DiscoveredRoute[]
   ): Promise<BaselineProbe> {
     return this.withWorktree(ref, async ({ projectDir }) => {
-      const buildOk = this.runMvn(projectDir, ["test"]);
+      const mvnOk = this.runMvn(projectDir, ["test"]);
+      const allReports = parseSurefire(projectDir);
+      // Test failures still produce Surefire reports; only a compile/build failure produces none.
+      const buildOk = mvnOk || allReports.length > 0;
       const existing = summarize(
-        parseSurefire(projectDir).filter((r) => !r.className.includes("GeneratedUpgrade"))
+        allReports.filter((r) => !r.className.includes("GeneratedUpgrade"))
       );
 
-      const generatable = buildOk
-        ? analysis.uncoveredCallSites.filter((s) => s.generatable)
-        : [];
+      const canGenerate = !detectLayout(projectDir).multiModule;
+      const generatable =
+        buildOk && canGenerate ? analysis.uncoveredCallSites.filter((s) => s.generatable) : [];
       const goldens: GoldenValue[] = [];
       let probePassed = true;
       let probeFailureText: string | null = null;
@@ -410,8 +440,9 @@ export class JavaUpgradeVerificationEngine {
     return this.withWorktree(ref, async ({ projectDir, commitSha }) => {
       const graph = this.adapter.resolveDependencyGraph(projectDir);
 
+      const canGenerate = !detectLayout(projectDir).multiModule;
       const goldenByMethod = new Map(probe.goldens.map((g) => [g.methodName, g.value]));
-      for (const site of analysis.uncoveredCallSites) {
+      for (const site of canGenerate ? analysis.uncoveredCallSites : []) {
         if (!site.generatable) continue;
         const golden = goldenByMethod.get(site.methodName);
         if (golden === undefined) continue;
@@ -419,9 +450,10 @@ export class JavaUpgradeVerificationEngine {
         this.writeTestSource(projectDir, test.className, test.source);
       }
 
-      const buildOk = this.runMvn(projectDir, ["test"]);
-
+      const mvnOk = this.runMvn(projectDir, ["test"]);
       const allResults = parseSurefire(projectDir);
+      // A test failure leaves reports behind; a compile failure does not.
+      const buildOk = mvnOk || allResults.length > 0;
       const existing = summarize(
         allResults.filter((r) => !r.className.includes("GeneratedUpgrade"))
       );
@@ -454,6 +486,58 @@ export class JavaUpgradeVerificationEngine {
         dependencyGraph: graph,
       };
     });
+  }
+
+  private analyzeProject(projectDir: string, namespaces: NamespaceIndex): SourceAnalysis {
+    const layout = detectLayout(projectDir);
+    if (!layout.multiModule) return analyzeJavaSources(projectDir, namespaces);
+    const dirs = moduleDirs(layout, this.modules).filter((dir) =>
+      fs.existsSync(path.join(dir, "src", "main", "java"))
+    );
+    if (dirs.length === 0) return analyzeJavaSources(projectDir, namespaces);
+    const analyses = dirs.map((dir) => analyzeJavaSources(dir, namespaces));
+    return {
+      mainClass: analyses.find((a) => a.mainClass)?.mainClass ?? null,
+      callSites: analyses.flatMap((a) => a.callSites),
+      uncoveredCallSites: analyses.flatMap((a) => a.uncoveredCallSites),
+      routes: analyses.flatMap((a) => a.routes),
+      uncoveredRoutes: analyses.flatMap((a) => a.uncoveredRoutes),
+      stats: analyses.reduce<SourceAnalysis["stats"]>(
+        (acc, a) => ({
+          mainJavaFiles: acc.mainJavaFiles + a.stats.mainJavaFiles,
+          testJavaFiles: acc.testJavaFiles + a.stats.testJavaFiles,
+          classes: acc.classes + a.stats.classes,
+          methods: acc.methods + a.stats.methods,
+          httpRoutes: acc.httpRoutes + a.stats.httpRoutes,
+          existingTests: acc.existingTests + a.stats.existingTests,
+          springBoot: acc.springBoot || a.stats.springBoot,
+        }),
+        {
+          mainJavaFiles: 0,
+          testJavaFiles: 0,
+          classes: 0,
+          methods: 0,
+          httpRoutes: 0,
+          existingTests: 0,
+          springBoot: false,
+        }
+      ),
+    };
+  }
+
+  private deriveProjectRequests(projectDir: string) {
+    const layout = detectLayout(projectDir);
+    const dirs = layout.multiModule ? moduleDirs(layout, this.modules) : [projectDir];
+    return dirs.flatMap((dir) => deriveRequestsFromTests(dir));
+  }
+
+  private buildBytecodeGraph(projectDir: string) {
+    const layout = detectLayout(projectDir);
+    const dirs = layout.multiModule ? moduleDirs(layout, this.modules) : [projectDir];
+    const classDirs = dirs
+      .map((dir) => path.join(dir, "target", "classes"))
+      .filter((dir) => fs.existsSync(dir));
+    return buildSpringGraph(indexBytecode(classDirs));
   }
 
   private springProbeRoutes(reachability: RouteReachability[]): DiscoveredRoute[] {
@@ -512,19 +596,28 @@ export class JavaUpgradeVerificationEngine {
 
     const namespaces = extractNamespaces(this.collectChangedJars(impact));
     const baselineScan = await this.withWorktree(base, ({ projectDir }) => ({
-      analysis: analyzeJavaSources(projectDir, namespaces),
-      requests: deriveRequestsFromTests(projectDir),
+      analysis: this.analyzeProject(projectDir, namespaces),
+      requests: this.deriveProjectRequests(projectDir),
     }));
     const analysis = baselineScan.analysis;
 
     const bytecodeGraph = await this.withWorktree(base, ({ projectDir }) => {
       this.runMvn(projectDir, ["test-compile"]);
-      return buildSpringGraph(indexBytecode([path.join(projectDir, "target", "classes")]));
+      return this.buildBytecodeGraph(projectDir);
     });
 
-    const coverage = await this.withWorktree(base, ({ projectDir }) =>
-      runJacoco(projectDir, (args) => this.runMvn(projectDir, args))
-    );
+    const coverage = await this.withWorktree(base, ({ projectDir }) => {
+      if (detectLayout(projectDir).multiModule) {
+        return {
+          ok: false,
+          covered: new Set<string>(),
+          coveredMethodCount: 0,
+          classCount: 0,
+          note: "multi-module coverage is not aggregated",
+        };
+      }
+      return runJacoco(projectDir, (args) => this.runMvn(projectDir, args));
+    });
 
     const reachability = analyzeReachability(
       bytecodeGraph,
