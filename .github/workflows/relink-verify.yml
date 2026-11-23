@@ -1,0 +1,73 @@
+name: ReLink verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Maven project path
+        required: false
+        default: java-service
+      base:
+        description: Baseline ref
+        required: true
+      candidate:
+        description: Candidate ref
+        required: false
+        default: HEAD
+  pull_request:
+    paths:
+      - "**/pom.xml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: relink
+        continue-on-error: true
+        uses: ./action
+        with:
+          project: ${{ github.event_name == 'pull_request' && 'java-service' || inputs.project }}
+          base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.base }}
+          candidate: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate }}
+
+      - name: Comment the report on the pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.existsSync('relink-report.md')
+              ? fs.readFileSync('relink-report.md', 'utf8')
+              : 'ReLink report was not produced.';
+            const marker = '<!-- relink-report -->';
+            const comments = await github.rest.issues.listComments({
+              ...context.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.data.find((comment) => comment.body.includes(marker));
+            const payload = `${marker}\n${body}`;
+            if (existing) {
+              await github.rest.issues.updateComment({
+                ...context.repo,
+                comment_id: existing.id,
+                body: payload,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: context.issue.number,
+                body: payload,
+              });
+            }
+
+      - name: Fail when a regression was detected
+        if: steps.relink.outcome == 'failure'
+        run: exit 1

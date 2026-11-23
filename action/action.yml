@@ -1,0 +1,84 @@
+name: ReLink upgrade verification
+description: Verifies a dependency-upgrade ref against its baseline and fails on runtime regressions
+inputs:
+  project:
+    description: Path to the Maven project inside the repository
+    required: false
+    default: "."
+  base:
+    description: Baseline git ref (before the upgrade)
+    required: true
+  candidate:
+    description: Candidate git ref (the upgrade)
+    required: false
+    default: "HEAD"
+  out:
+    description: Markdown report path
+    required: false
+    default: relink-report.md
+  json:
+    description: Machine-readable summary path
+    required: false
+    default: relink-summary.json
+  fail-on-regression:
+    description: Fail the step when a regression is detected
+    required: false
+    default: "true"
+  java-version:
+    required: false
+    default: "21"
+  bun-version:
+    required: false
+    default: "1.1.14"
+outputs:
+  report:
+    description: Path to the markdown report
+    value: ${{ steps.verify.outputs.report }}
+  regressions:
+    description: Number of detected regressions
+    value: ${{ steps.verify.outputs.regressions }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+        cache: maven
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: ${{ inputs.bun-version }}
+    - name: Install ReLink dependencies
+      shell: bash
+      run: bun install --frozen-lockfile
+    - name: Verify upgrade
+      id: verify
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        BASE: ${{ inputs.base }}
+        CANDIDATE: ${{ inputs.candidate }}
+        OUT: ${{ inputs.out }}
+        SUMMARY: ${{ inputs.json }}
+        FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+      run: |
+        set -u
+        args=(--repo . --project "$PROJECT" --base "$BASE" --candidate "$CANDIDATE" --out "$OUT" --json "$SUMMARY")
+        if [ "$FAIL_ON_REGRESSION" = "true" ]; then
+          args+=(--fail-on-regression)
+        fi
+        bun run src/cli.ts "${args[@]}"
+        echo "report=$OUT" >> "$GITHUB_OUTPUT"
+        if [ -f "$SUMMARY" ]; then
+          echo "regressions=$(jq -r '.regressions | length' "$SUMMARY")" >> "$GITHUB_OUTPUT"
+        else
+          echo "regressions=0" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: relink-report
+        path: |
+          ${{ inputs.out }}
+          ${{ inputs.json }}
+        if-no-files-found: warn

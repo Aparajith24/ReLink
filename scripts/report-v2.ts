@@ -50,7 +50,7 @@ lines.push("");
 
 lines.push("## Experiment 1 — baseline vs identical commit");
 lines.push("");
-lines.push("| Repository | HEAD | Classes | Routes | Verifiable (GET, no path vars) | Unresolved methods | Surefire-executed tests | Baseline failures | Seconds | Notes |");
+lines.push("| Repository | HEAD | Classes | Routes | Verifiable (test-derived request) | Unresolved methods | Surefire-executed tests | Baseline failures | Seconds | Notes |");
 lines.push("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |");
 for (const repo of repos) {
   const r = exp1.find((row) => row.repo === repo);

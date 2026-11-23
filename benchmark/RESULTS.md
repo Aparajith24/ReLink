@@ -1,16 +1,16 @@
 # ReLink benchmark v2
 
-Generated: 2026-11-23T15:24:50.241Z
+Generated: 2026-11-23T15:38:24.880Z
 
 Scope: three external repositories, controlled local branches only. No CVE claims are made against upstream projects.
 
 ## Experiment 1 — baseline vs identical commit
 
-| Repository | HEAD | Classes | Routes | Verifiable (GET, no path vars) | Unresolved methods | Surefire-executed tests | Baseline failures | Seconds | Notes |
+| Repository | HEAD | Classes | Routes | Verifiable (test-derived request) | Unresolved methods | Surefire-executed tests | Baseline failures | Seconds | Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `TestingRepository` | `009ef1e` | 5 | 2 | 1 | 3 | 10 | 0 | 5.6 | 3 methods contain unresolved app-internal calls (framework interfaces) |
-| `spring-petclinic` | `500158f` | 30 | 17 | 7 | 5 | 79 | 0 | 16.4 | 5 methods contain unresolved app-internal calls (framework interfaces) |
-| `jhipster-sample-app` | `6b000b5` | 91 | 37 | 9 | 34 | 53 | 0 | 67.0 | 34 methods contain unresolved app-internal calls (framework interfaces) |
+| `TestingRepository` | `009ef1e` | 5 | 2 | 1 | 3 | 10 | 0 | 5.2 | 3 methods contain unresolved app-internal calls (framework interfaces) |
+| `spring-petclinic` | `500158f` | 30 | 17 | 17 | 5 | 79 | 0 | 15.7 | 5 methods contain unresolved app-internal calls (framework interfaces) |
+| `jhipster-sample-app` | `6b000b5` | 91 | 37 | 19 | 34 | 53 | 0 | 84.7 | 34 methods contain unresolved app-internal calls (framework interfaces) |
 
 Expected: 0 changed dependencies, 0 probes, 0 false positives. Any detection here is a false positive by construction.
 

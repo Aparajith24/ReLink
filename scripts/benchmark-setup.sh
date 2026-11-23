@@ -154,7 +154,9 @@ setup_petclinic() {
     local base="main"
     [ "$variant" = "broken" ] && base="eval/regression-ok"
     git -C "$dir" checkout -q -B "eval/regression-$variant" "$base"
-    add_dep "$dir/pom.xml" parent-lib 1.0
+    if [ "$variant" = "ok" ]; then
+      add_dep "$dir/pom.xml" parent-lib 1.0
+    fi
     mkdir -p "$(dirname "$ctl")"
     cat > "$ctl" <<'JAVA'
 package org.springframework.samples.petclinic.owner;

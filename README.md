@@ -38,6 +38,30 @@ Report: `docs/JAVA_UPGRADE_VERIFICATION_REPORT.md`.
 
 A full run takes ~25s cold (3 refs × Maven build + JVM boot), and it never writes to your working tree.
 
+### CI usage
+
+```bash
+bun run src/cli.ts --repo . --project . \
+  --base "$BASE_SHA" --candidate "$HEAD_SHA" \
+  --out relink-report.md --json relink-summary.json \
+  --fail-on-regression
+```
+
+Exits non-zero when the candidate build fails or a probed route regresses. A composite
+GitHub Action (`.github/actions` → `action/action.yml`) and a reference workflow that posts
+the matrix on the PR live in this repository; see `action/README.md`.
+
+### Suggested remediation
+
+```bash
+bun run src/cli.ts ... --remediate
+```
+
+When a parent artifact causes the regression, ReLink tries newer parent versions (local
+repository first, then Maven Central), re-runs the same baseline probes, and reports the
+first verified bump. Example: `com.example.eval:parent-lib 1.0 → 1.1` — build ok, 0 failed
+tests, 0 failed probes.
+
 ---
 
 ## 90-Second Demo Script
@@ -91,20 +115,23 @@ Why `mvn test` is green on the candidate: `javac` only compiles application sour
 - Real `git worktree` isolation per ref; no in-place `pom.xml` mutation, no dirty working tree.
 - Dynamic dependency-graph diffing (`mvn dependency:tree`) with no hardcoded coordinates.
 - Whole-JAR bytecode linkage scan (`jar tf` + `javap -c` / `javap -s`) between parent and upgraded JARs.
-- Automatic discovery of uncovered call sites and HTTP routes (no `verify.config.json`).
+- ASM bytecode index and Spring MVC graph (routes, handlers, services, repositories; inherited-method resolution).
+- `reached` / `unknown` / `not_reached` classification against the changed dependency, plus JaCoCo coverage correlation.
+- **Probe requests derived from the project's own tests** (MockMvc `perform(...)` and `RequestEntity`), including URI template values and form parameters. PetClinic: 17/17 routes verifiable.
 - Baseline golden capture, JUnit 5 regression test generation, Surefire result parsing.
-- Baseline vs candidate vs remediated execution matrix.
+- Baseline vs candidate vs remediated execution matrix; `--fail-on-regression` CI exit code; JSON summary.
+- GitHub Action + reference workflow that comments the matrix on a pull request.
+- `--remediate`: parent-version bump tried and re-verified automatically.
 
 ## Current Limitations (honest)
 
-- **Method support:** generated tests only cover `public static` methods returning non-void that take a single `String` JSON argument. Other signatures are reported as `skipped (unsupported signature)`.
-- **Input synthesis:** JSON arguments are synthesized from `.path("key").asText/asInt/asBoolean(...)` string literals in the method body. Other input construction is not inferred.
-- **Route discovery:** heuristic textual/AST-lite parsing for `com.sun.net.httpserver` `createContext` and Spring `@Get/PostMapping`. Dynamic routing or framework indirection may be missed.
-- **Service startup:** assumes the service is launched as `java -cp <classpath> <mainClass> <port>` and that it accepts the port as `args[0]` (or binds a matching port).
-- **Dependency linkage depth:** scans direct parent JARs against their upgraded child JARs (1 hop); does not walk arbitrary N-hop chains.
-- **Build shape:** single-module Maven projects only; no multi-module reactor support.
-- **No AI remediation:** reports the broken descriptor and stack trace; does not query Maven Central or edit `pom.xml` automatically.
-- **No GitHub integration / no Docker:** runs locally; no PR comments, no Testcontainers.
+- **Request derivation sources:** MockMvc `perform(get|post|...)` and `RequestEntity` only; OpenAPI specs and recorded traffic are not used yet. Routes without such a request remain `unverified`.
+- **Generated JUnit tests:** only `public static` methods returning non-void with a single `String` argument; other signatures are reported as `skipped (unsupported signature)`. Spring apps rely on HTTP verification.
+- **Multi-module Maven:** not supported; the root project is analysed.
+- **Linkage depth:** direct parent JARs against their upgraded child JARs (1 hop).
+- **Service startup:** assumes `java -cp <classpath> <mainClass> <port>` (or Spring Boot `--server.port`), and no Docker/Testcontainers services.
+- **Remediation scope:** parent-version bumps only; no arbitrary code patches, no automatic merge.
+- **Not built:** historical Snyk/Dependabot PR ingestion, Node/Python adapters, AI diagnosis.
 
 ## Roadmap (not built)
 
@@ -120,9 +147,9 @@ Multi-module Maven, N-hop linkage chains, JaCoCo-based test selection, AI-diagno
 | --- | --- | --- |
 | 1. Real Git-based verification | **Done** | `git worktree` per ref; no in-place `pom.xml` mutation |
 | 2. Generic Java verification contract | **Done (auto-discovery)** | `verify.config.json` removed; call sites and routes are discovered from source |
-| 3. Generalised impact analysis | Partial | 1-hop parent→child linkage, single-module, no JaCoCo test selection |
-| 4. GitHub integration | Not started | No PR comments / GitHub App |
-| 5. Intelligent diagnosis & remediation | Not started | Reports evidence only; no autonomous patch |
+| 3. Generalised impact analysis | Partial | 1-hop linkage, single-module; route reachability + JaCoCo done |
+| 4. GitHub integration | **Action + workflow** | Composite action and PR comment workflow in repo; no hosted app |
+| 5. Intelligent diagnosis & remediation | **Parent bump** | `--remediate` tries newer parent versions and re-verifies |
 
 Outreach readiness (advisor checklist):
 
@@ -150,7 +177,12 @@ Next steps before talking to engineers:
 - `src/maven-adapter.ts` — dependency-tree diff + `javap`/`jar tf` bytecode linkage scanner.
 - `src/jar-namespaces.ts` — JAR namespace/symbol extraction.
 - `src/java-source-analyzer.ts` — call-site, route, input synthesis and coverage-gap analysis.
+- `src/request-derivation.ts` — derives probe requests from the project's own tests.
+- `src/spring-graph.ts` — Spring route/bean graph, reachability, coverage intersection.
+- `src/remediation.ts` — parent-version bump trials with re-verification.
 - `src/test-generator.ts` — JUnit 5 probe and regression test generation.
 - `src/verification-engine.ts` — worktree orchestration, probe/verify, Surefire parsing, HTTP probing.
-- `src/cli.ts` — CLI, ephemeral demo repo, report rendering.
+- `src/cli.ts` — CLI, ephemeral demo repo, report rendering, CI exit code and JSON summary.
+- `action/` — composite GitHub Action; `.github/workflows/relink-verify.yml` — reference workflow.
+- `benchmark/` — reproducible fixtures and published results.
 - `docs/` — generated report + research notes (gitignored).

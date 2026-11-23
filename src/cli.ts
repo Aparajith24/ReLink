@@ -3,12 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { JavaUpgradeVerificationEngine, RunSummary, TestSummary } from "./verification-engine.js";
+import { attemptRemediation, RemediationAttempt } from "./remediation.js";
 
 function parseArgs(argv: string[]) {
   const args: Record<string, string> = {
     project: "java-service",
     repo: ".",
     out: "docs/JAVA_UPGRADE_VERIFICATION_REPORT.md",
+    json: "",
     base: "main",
     candidate: "snyk/upgrade-snakeyaml-2.2",
     remediated: "fix/upgrade-jackson-yaml-2.15.4",
@@ -162,6 +164,11 @@ function renderReport(summary: RunSummary): string {
   lines.push(
     `- Application methods referencing changed dependencies: **${changedCoverage.referencingMethods}** across ${changedCoverage.referencingClasses} classes; covered by existing tests: **${changedCoverage.coveredReferencingMethods}**`
   );
+  if (reachability.length > 0) {
+    const verifiableCount = reachability.filter((r) => r.verifiable).length;
+    const percent = Math.round((verifiableCount / reachability.length) * 100);
+    lines.push(`- Verifiable routes: **${verifiableCount}/${reachability.length} (${percent}%)**`);
+  }
   if (reachability.length === 0) {
     lines.push("- No Spring MVC routes discovered (non-Spring app or no controllers).");
   } else {
@@ -268,8 +275,79 @@ function renderReport(summary: RunSummary): string {
   return lines.join("\n");
 }
 
+function collectRegressions(summary: RunSummary): string[] {
+  const regressions: string[] = [];
+  if (!summary.candidate.buildOk) regressions.push("candidate build failed");
+  if (summary.candidate.generated && summary.candidate.generated.failed > 0) {
+    regressions.push(
+      `generated regression test failed: ${summary.candidate.generated.failureText ?? "unknown"}`
+    );
+  }
+  for (const probe of summary.candidate.http.filter((result) => !result.passed)) {
+    regressions.push(
+      `${probe.endpoint} returned HTTP ${probe.status} (expected ${probe.expectedStatus})`
+    );
+  }
+  return regressions;
+}
+
+function renderRemediation(attempts: RemediationAttempt[]): string {
+  if (attempts.length === 0) {
+    return "\n## 7. Suggested remediation\n\nNo newer parent version was available to test.\n";
+  }
+  const lines = ["", "## 7. Suggested remediation", ""];
+  lines.push("| Parent | From → To | Build | Failed tests | Failed probes | Verified |");
+  lines.push("| :--- | :--- | :---: | :---: | :---: | :---: |");
+  for (const attempt of attempts) {
+    lines.push(
+      `| \`${attempt.parent}\` | \`${attempt.from}\` → \`${attempt.to}\` | ${
+        attempt.buildOk ? "ok" : "failed"
+      } | ${attempt.testsFailed} | ${attempt.failedProbes} | ${
+        attempt.verified ? "**yes**" : "no"
+      } |`
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
+function summaryJson(
+  summary: RunSummary,
+  regressions: string[],
+  remediation: RemediationAttempt[] = []
+) {
+  const verifiable = summary.reachability.filter((route) => route.verifiable).length;
+  return {
+    baseRef: summary.baseline.gitRef,
+    candidateRef: summary.candidate.gitRef,
+    remediatedRef: summary.remediated?.gitRef ?? null,
+    changedDependencies: summary.impact.changes.map((change) => ({
+      artifact: `${change.groupId}:${change.artifactId}`,
+      from: change.oldVersion,
+      to: change.newVersion,
+      transitive: change.isTransitive,
+    })),
+    routes: summary.reachability.length,
+    verifiableRoutes: verifiable,
+    probes: summary.probeRoutes.length,
+    baseline: {
+      buildOk: summary.baseline.buildOk,
+      tests: summary.baseline.existing,
+      failedProbes: summary.baseline.http.filter((probe) => !probe.passed).length,
+    },
+    candidate: {
+      buildOk: summary.candidate.buildOk,
+      tests: summary.candidate.existing,
+      failedProbes: summary.candidate.http.filter((probe) => !probe.passed).length,
+    },
+    regressions,
+    remediation,
+  };
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  const failOnRegression = process.argv.includes("--fail-on-regression");
+  const remediate = process.argv.includes("--remediate");
   const repoRoot = path.resolve(args.repo);
   const useOuterRepo =
     gitRefExists(repoRoot, args.base) &&
@@ -293,9 +371,38 @@ async function main() {
 
     const summary = await engine.run(args.base, args.candidate, remediatedRef);
 
-    const report = renderReport(summary);
+    const regressions = collectRegressions(summary);
+    let remediation: RemediationAttempt[] = [];
+    if (remediate && regressions.length > 0) {
+      console.log("3. Attempting parent-version remediation with re-verification...");
+      remediation = await attemptRemediation({
+        engine,
+        repoRoot: targetRepoRoot,
+        candidateRef: args.candidate,
+        impact: summary.impact,
+        analysis: summary.analysis,
+        probe: summary.probe,
+        probeRoutes: summary.probeRoutes,
+        port: 18095,
+      });
+    }
+
+    const report = renderReport(summary) + (remediate ? renderRemediation(remediation) : "");
     fs.mkdirSync(path.dirname(reportPath), { recursive: true });
     fs.writeFileSync(reportPath, report, "utf8");
+
+    if (args.json) {
+      const jsonPath = path.resolve(args.json);
+      fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
+      fs.writeFileSync(
+        jsonPath,
+        JSON.stringify(summaryJson(summary, regressions, remediation), null, 2),
+        "utf8"
+      );
+    }
+    if (failOnRegression && regressions.length > 0) {
+      process.exitCode = 1;
+    }
 
     console.log("\n" + "=".repeat(92));
     console.log(report);
