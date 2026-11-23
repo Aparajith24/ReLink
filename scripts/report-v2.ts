@@ -50,7 +50,7 @@ lines.push("");
 
 lines.push("## Experiment 1 — baseline vs identical commit");
 lines.push("");
-lines.push("| Repository | HEAD | Classes | Routes | Verifiable (GET, no path vars) | Unresolved methods | Existing tests | Baseline failures | Seconds | Notes |");
+lines.push("| Repository | HEAD | Classes | Routes | Verifiable (GET, no path vars) | Unresolved methods | Surefire-executed tests | Baseline failures | Seconds | Notes |");
 lines.push("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |");
 for (const repo of repos) {
   const r = exp1.find((row) => row.repo === repo);
@@ -122,6 +122,8 @@ lines.push("- Controlled binary incompatibility: local Maven fixture `com.exampl
 lines.push("- Baseline and remediated refs are verified with the same probes; a candidate-only failure is a detection, an identical failure is pre-existing.");
 lines.push("- JaCoCo is run through the plugin goals; when the project already binds JaCoCo, the agent is not attached twice.");
 lines.push("- After the jhipster run, bodyless non-GET probing was disabled; that artifact still contains one pre-existing `400` row for a POST route, labelled pre-existing.");
+lines.push("- \"Surefire-executed tests\" counts test cases executed by the Maven build. Earlier figures of 81 (PetClinic) and 214 (JHipster) came from counting `@Test` annotations in source, which over-counts; they are not used here.");
+lines.push("- Reproduce from a fresh clone: `bun install`, `bun run fixtures:setup`, `bun run benchmark:setup`, `bun run benchmark`, `bun run benchmark:report`.");
 lines.push("- Times include Maven resolution and JVM startup and are machine-specific.");
 
 const outPath = path.join(REPORT_DIR, "BENCHMARK_V2.md");
