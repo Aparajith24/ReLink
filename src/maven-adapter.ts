@@ -150,14 +150,23 @@ export class MavenDependencyAdapter {
       return [];
     }
 
-    const parentClasses = execFileSync("jar", ["tf", parentJar], { encoding: "utf8" })
-      .split("\n")
+    const listJar = (jarPath: string): string[] => {
+      try {
+        return execFileSync("jar", ["tf", jarPath], {
+          encoding: "utf8",
+          maxBuffer: 256 * 1024 * 1024,
+        }).split("\n");
+      } catch {
+        return [];
+      }
+    };
+
+    const parentClasses = listJar(parentJar)
       .filter((entry) => entry.endsWith(".class") && !entry.includes("module-info"))
       .map((entry) => entry.replace(/\.class$/, "").replace(/\//g, "."));
 
     const targetClassesSet = new Set(
-      execFileSync("jar", ["tf", targetJar], { encoding: "utf8" })
-        .split("\n")
+      listJar(targetJar)
         .filter((entry) => entry.endsWith(".class"))
         .map((entry) => entry.replace(/\.class$/, ""))
     );
@@ -165,11 +174,15 @@ export class MavenDependencyAdapter {
     if (parentClasses.length === 0) return [];
 
     // Disassemble all classes in the parent JAR in a single javap invocation
-    const disassembled = execFileSync(
-      "javap",
-      ["-cp", parentJar, "-c", ...parentClasses],
-      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
-    );
+    let disassembled: string;
+    try {
+      disassembled = execFileSync("javap", ["-cp", parentJar, "-c", ...parentClasses], {
+        encoding: "utf8",
+        maxBuffer: 128 * 1024 * 1024,
+      });
+    } catch {
+      return [];
+    }
 
     const issues: BytecodeLinkageIssue[] = [];
     const targetDescriptorCache = new Map<string, string[]>();
