@@ -1,14 +1,18 @@
 # ReLink
 
-ReLink independently verifies software changes. It runs a **baseline** Git ref and a **candidate**
-ref (plus an optional remediated ref) in isolated worktrees/containers, executes builds, tests and
-HTTP probes, then reports exactly what passed, failed, was inconclusive or could not be verified.
+Relink checks whether a software update changes how your application behaves.
 
-It is **not** a vulnerability scanner and does not auto-merge. Its first product is a
-**Verified Upgrade Check** for dependency-upgrade PRs from Dependabot, Renovate, Snyk or manual
-changes.
+It runs the old and new versions of your project, executes the build, tests and HTTP checks, and
+compares the results. You get a clear answer: **VERIFIED**, **REGRESSION**, **INCONCLUSIVE** or
+**UNVERIFIED**.
 
-## What exists now
+For example, your tests may still pass after a library upgrade while an API endpoint starts
+returning `500`. Relink runs both versions and reports that runtime regression.
+
+It is not a vulnerability scanner and does not merge code. It is built for dependency-upgrade pull
+requests from tools such as Dependabot, Renovate, Snyk or manual changes.
+
+## Current capabilities
 
 - Explicit validated JSON configuration (refs, commands, probes, runtime, limits, secrets,
   per-service multi-project config).
@@ -362,25 +366,11 @@ service is implemented.
   containers (they parse data rather than executing project code, but they are not sandboxed).
 - Secrets are redacted from logs/evidence, but command logs and artifacts may still contain
   sensitive project output; treat evidence as customer data.
-- Not implemented yet: finding ingestion (Snyk/Dependabot/Renovate/OSV), GitHub App, hosted
-  evidence store/graph, RBAC/SSO, AI remediation, automatic PR generation, cross-run history,
-  React/Playwright browser flows, React Native/Flutter, deep FastAPI/Django model support, Gradle
-  resolved-dependency/bytecode-linkage depth, and real Spring Boot DB/auth fixture orchestration.
+- Not supported yet: React/Playwright browser flows, React Native/Flutter, deep FastAPI/Django
+  model support, Gradle resolved-dependency/bytecode-linkage depth, real Spring Boot DB/auth
+  fixture orchestration, and lockfile transitive diffs.
 - The GitHub Action/Maven plugin have not been exercised in a live hosted CI environment as part
   of this repository's tests.
-
-## Future roadmap
-
-1. **Phase 2 — Ingestion/orchestration:** GitHub App, Dependabot/Renovate PR detection,
-   Snyk/OSV findings, queue/Postgres, minimal API, RBAC/audit.
-2. **Phase 3 — Bounded AI remediation:** isolated worktree agent proposals with tool allowlists,
-   budgets and plan approval; deterministic ReLink verification remains the judge; no auto-merge.
-3. **Phase 4 — Evidence platform:** managed workers, cross-repository Software Behaviour Evidence
-   Graph, historical regression intelligence, team policies/approvals, SSO/RBAC/audit, analytics.
-4. **Phase 5 — GitHub integration:** evidence-backed checks and PRs requiring human approval,
-   re-verification on push, audit export.
-5. **Deeper stack support:** React/Playwright `ui-e2e`, Gradle resolved graph/bytecode linkage,
-   richer FastAPI/Django/Spring Boot fixture orchestration, lockfile transitive diffs.
 
 ## Contributing and license
 
