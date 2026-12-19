@@ -20,5 +20,19 @@ docs/
 .vscode/
 relink-vals
 
+# Private research, contacts, secrets and local environments (never publish)
+research/
+.env
+.env.*
+*.pem
+*.key
+secrets/
+coverage/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
 # Packaged artifacts
 *.tgz

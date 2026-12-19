@@ -10,6 +10,14 @@
 
   <name>ReLink Maven Plugin</name>
   <description>Verifies that a dependency upgrade preserves build, tests and probed behaviour.</description>
+  <url>https://github.com/Aparajith24/ReLink</url>
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
 
   <properties>
     <maven.compiler.release>17</maven.compiler.release>

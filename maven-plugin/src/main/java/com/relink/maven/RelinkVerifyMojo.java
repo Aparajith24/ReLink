@@ -17,7 +17,7 @@ import org.apache.maven.project.MavenProject;
 /**
  * Runs the ReLink CLI for the current repository and fails the build when the
  * candidate ref regresses. The CLI is resolved from relink.command, or
- * "npx --yes relink" by default. Node.js 18+ must be available.
+ * "npx --yes relink-cli" by default. Node.js 18+ must be available.
  */
 @Mojo(name = "verify", defaultPhase = LifecyclePhase.VERIFY, threadSafe = true)
 public class RelinkVerifyMojo extends AbstractMojo {
@@ -46,7 +46,7 @@ public class RelinkVerifyMojo extends AbstractMojo {
     @Parameter(property = "relink.failOnRegression", defaultValue = "true")
     private boolean failOnRegression;
 
-    @Parameter(property = "relink.command", defaultValue = "npx --yes relink")
+    @Parameter(property = "relink.command", defaultValue = "npx --yes relink-cli")
     private String command;
 
     @Override
