@@ -1,0 +1,502 @@
+import { describe, expect, test } from "bun:test";
+import { InvalidStateTransitionError, RunStateMachine } from "../src/core/lifecycle.js";
+import { classifyTests, evaluatePolicy } from "../src/core/policy.js";
+import type {
+  NormalizedConfig,
+  ProbeExecution,
+  ProbeSpec,
+  RefRun,
+  RuntimeRefResult,
+  TestOutcome,
+} from "../src/core/types.js";
+
+function makeConfig(
+  verificationOverrides: Partial<NormalizedConfig["verification"]> = {}
+): NormalizedConfig {
+  return {
+    version: 1,
+    repo: "/tmp/repo",
+    project: ".",
+    ecosystem: "node",
+    base: "main",
+    candidate: "upgrade",
+    commands: {},
+    runtime: {
+      portEnv: "PORT",
+      readyPath: "/",
+      startupTimeoutMs: 5000,
+      probeTimeoutMs: 2000,
+      env: {},
+    },
+    probes: [],
+    java: { modules: [], skipLinkage: true, remediate: false },
+    node: {},
+    python: { executable: "python3", testRunner: "auto" },
+    verification: {
+      requireBuild: true,
+      requireTests: true,
+      requireRuntimeProbes: true,
+      failOnRegression: false,
+      failOnUnverified: false,
+      ...verificationOverrides,
+    },
+    outputs: {
+      report: "/tmp/report.md",
+      summary: null,
+      evidence: "/tmp/evidence.json",
+      artifactsDir: "/tmp/artifacts",
+    },
+    execution: {
+      mode: "local",
+      image: "relink-sandbox-node:0.1.0",
+      network: "none",
+      cpus: 2,
+      memoryMb: 2048,
+      pidsLimit: 256,
+      tmpfsSizeMb: 256,
+      readOnlyRootfs: true,
+    },
+    secrets: {},
+    timeoutMs: 60_000,
+    configSha256: "a".repeat(64),
+    configSources: ["test"],
+  };
+}
+
+function makeTests(overrides: Partial<TestOutcome> = {}): TestOutcome {
+  return {
+    status: "PASS",
+    total: 3,
+    passed: 3,
+    failed: 0,
+    failures: [],
+    failureText: null,
+    commandId: "cmd-test",
+    ...overrides,
+  };
+}
+
+function makeProbeSpec(compareBody = false): ProbeSpec {
+  return {
+    name: "health",
+    method: "GET",
+    path: "/health",
+    compareBody,
+    source: "config",
+  };
+}
+
+function makeExecution(params: {
+  ref: "baseline" | "candidate";
+  httpStatus: number | null;
+  status: "PASS" | "FAIL" | "UNKNOWN" | "UNVERIFIED";
+  probe?: ProbeSpec;
+  bodySha256?: string | null;
+}): ProbeExecution {
+  return {
+    probe: params.probe ?? makeProbeSpec(),
+    ref: params.ref,
+    commitSha: params.ref === "baseline" ? "1111" : "2222",
+    status: params.status,
+    httpStatus: params.httpStatus,
+    bodySha256: params.bodySha256 === undefined ? "body" : params.bodySha256,
+    bodyBytes: 4,
+    durationMs: 5,
+    commandId: "cmd-service",
+  };
+}
+
+function makeRuntime(
+  ref: "baseline" | "candidate",
+  probes: ProbeExecution[],
+  overrides: Partial<RuntimeRefResult> = {}
+): RuntimeRefResult {
+  return {
+    available: true,
+    started: true,
+    probes,
+    serviceCommandId: "cmd-service",
+    ...overrides,
+  };
+}
+
+function makeRun(
+  refName: "baseline" | "candidate",
+  overrides: Partial<RefRun> = {}
+): RefRun {
+  return {
+    refName,
+    gitRef: refName === "baseline" ? "main" : "upgrade",
+    commitSha: refName === "baseline" ? "1111" : "2222",
+    build: {
+      id: "build",
+      kind: "build",
+      name: "build",
+      ref: refName,
+      status: "PASS",
+      commandId: "cmd-build",
+    },
+    tests: makeTests(),
+    runtime: undefined,
+    commands: [],
+    limitations: [],
+    ...overrides,
+  };
+}
+
+describe("run state machine", () => {
+  test("accepts the explicit lifecycle and records transitions", () => {
+    const machine = new RunStateMachine();
+    machine.transition("validating");
+    machine.transition("preparing");
+    machine.transition("verifying");
+    machine.transition("analyzing");
+    machine.transition("completed");
+    expect(machine.state).toBe("completed");
+    expect(machine.transitions.map((entry) => `${entry.from}->${entry.to}`)).toEqual([
+      "created->validating",
+      "validating->preparing",
+      "preparing->verifying",
+      "verifying->analyzing",
+      "analyzing->completed",
+    ]);
+  });
+
+  test("rejects skipping or reopening terminal states", () => {
+    const machine = new RunStateMachine();
+    expect(() => machine.transition("verifying")).toThrow(InvalidStateTransitionError);
+    machine.transition("validating");
+    machine.transition("preparing");
+    machine.transition("verifying");
+    machine.transition("analyzing");
+    machine.transition("completed");
+    expect(() => machine.transition("failed")).toThrow(InvalidStateTransitionError);
+    expect(() => machine.transition("analyzing")).toThrow(InvalidStateTransitionError);
+  });
+
+  test("fail moves a non-terminal run to failed once", () => {
+    const machine = new RunStateMachine();
+    machine.transition("validating");
+    machine.fail(new Error("boom"));
+    expect(machine.state).toBe("failed");
+    const count = machine.transitions.length;
+    machine.fail(new Error("again"));
+    expect(machine.transitions.length).toBe(count);
+  });
+});
+
+describe("test classification", () => {
+  test("baseline passing and candidate failing produces a regression", () => {
+    const result = classifyTests(
+      makeTests(),
+      makeTests({
+        status: "FAIL",
+        passed: 2,
+        failed: 1,
+        failures: [{ name: "suite>test-a" }],
+      })
+    );
+    expect(result.regressions).toHaveLength(1);
+    expect(result.regressions[0].kind).toBe("test");
+    expect(result.preExistingFailures).toHaveLength(0);
+  });
+
+  test("identical failures on both refs are pre-existing, not candidate regressions", () => {
+    const result = classifyTests(
+      makeTests({
+        status: "FAIL",
+        passed: 2,
+        failed: 1,
+        failures: [{ name: "suite>test-a" }],
+      }),
+      makeTests({
+        status: "FAIL",
+        passed: 2,
+        failed: 1,
+        failures: [{ name: "suite>test-a" }],
+      })
+    );
+    expect(result.regressions).toHaveLength(0);
+    expect(result.preExistingFailures.join(" ")).toContain("test-a");
+  });
+
+  test("a new failure beyond pre-existing failures is a regression", () => {
+    const result = classifyTests(
+      makeTests({
+        status: "FAIL",
+        passed: 1,
+        failed: 1,
+        failures: [{ name: "suite>test-a" }],
+      }),
+      makeTests({
+        status: "FAIL",
+        passed: 0,
+        failed: 2,
+        failures: [{ name: "suite>test-a" }, { name: "suite>test-b" }],
+      })
+    );
+    expect(result.regressions).toHaveLength(1);
+    expect(result.regressions[0].name).toBe("suite>test-b");
+    expect(result.preExistingFailures.join(" ")).toContain("test-a");
+  });
+});
+
+describe("verification policy", () => {
+  test("candidate build failure is a regression", () => {
+    const baseline = makeRun("baseline");
+    const candidate = makeRun("candidate", {
+      build: {
+        id: "build",
+        kind: "build",
+        name: "build",
+        ref: "candidate",
+        status: "FAIL",
+        commandId: "cmd-build",
+        reason: "compile failed",
+      },
+    });
+    const result = evaluatePolicy({
+      config: makeConfig({ requireRuntimeProbes: false }),
+      baseline,
+      candidate,
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("REGRESSION");
+    expect(result.regressions.map((r) => r.kind)).toContain("candidate-build");
+  });
+
+  test("identical baseline/candidate test failures are INCONCLUSIVE, not REGRESSION", () => {
+    const failing = makeTests({
+      status: "FAIL",
+      passed: 2,
+      failed: 1,
+      failures: [{ name: "test:a" }],
+    });
+    const result = evaluatePolicy({
+      config: makeConfig({ requireRuntimeProbes: false }),
+      baseline: makeRun("baseline", { tests: failing }),
+      candidate: makeRun("candidate", { tests: failing }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("INCONCLUSIVE");
+    expect(result.regressions).toHaveLength(0);
+    expect(result.preExistingFailures.length).toBeGreaterThan(0);
+  });
+
+  test("missing probes yield UNVERIFIED when runtime probes are required", () => {
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: {
+          available: false,
+          started: false,
+          probes: [],
+          limitation: "no runtime command configured",
+        },
+      }),
+      candidate: makeRun("candidate", {
+        runtime: {
+          available: false,
+          started: false,
+          probes: [],
+          limitation: "no runtime command configured",
+        },
+      }),
+      limitations: ["no runtime command configured"],
+    });
+    expect(result.policy.decision).toBe("UNVERIFIED");
+    expect(result.policy.coverage.required).toContain("runtime-probe");
+    expect(result.policy.coverage.unverified.join(" ")).toContain("runtime-probe");
+  });
+
+  test("explicitly not requiring runtime probes can produce VERIFIED on build+tests", () => {
+    const result = evaluatePolicy({
+      config: makeConfig({ requireRuntimeProbes: false }),
+      baseline: makeRun("baseline"),
+      candidate: makeRun("candidate"),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("VERIFIED");
+  });
+
+  test("an unchanged passing probe yields VERIFIED", () => {
+    const spec = makeProbeSpec();
+    const baselineProbe = makeExecution({
+      ref: "baseline",
+      httpStatus: 200,
+      status: "PASS",
+      probe: spec,
+    });
+    const candidateProbe = makeExecution({
+      ref: "candidate",
+      httpStatus: 200,
+      status: "PASS",
+      probe: spec,
+    });
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [baselineProbe]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [candidateProbe]),
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("VERIFIED");
+    expect(result.probeComparisons[0].classification).toBe("unchanged_pass");
+    expect(result.regressions).toHaveLength(0);
+  });
+
+  test("a 200 baseline to 500 candidate probe is exactly one regression", () => {
+    const spec = makeProbeSpec();
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          makeExecution({ ref: "baseline", httpStatus: 200, status: "PASS", probe: spec }),
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          makeExecution({ ref: "candidate", httpStatus: 500, status: "FAIL", probe: spec }),
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("REGRESSION");
+    expect(result.regressions).toHaveLength(1);
+    expect(result.regressions[0].kind).toBe("runtime-probe");
+    expect(result.regressions[0].probe).toBe("health");
+    expect(result.probeComparisons[0].classification).toBe("candidate_regression");
+  });
+
+  test("identical HTTP 500s are pre-existing and INCONCLUSIVE, not REGRESSION", () => {
+    const spec = makeProbeSpec();
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          makeExecution({ ref: "baseline", httpStatus: 500, status: "FAIL", probe: spec }),
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          makeExecution({ ref: "candidate", httpStatus: 500, status: "FAIL", probe: spec }),
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("INCONCLUSIVE");
+    expect(result.regressions).toHaveLength(0);
+    expect(result.probeComparisons[0].classification).toBe("unchanged_failure");
+    expect(result.policy.preExistingFailures.join(" ")).toContain("health");
+  });
+
+  test("a candidate service startup failure when baseline started is a regression", () => {
+    const spec = makeProbeSpec();
+    const baseProbe = makeExecution({
+      ref: "baseline",
+      httpStatus: 200,
+      status: "PASS",
+      probe: spec,
+    });
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [baseProbe]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: {
+          available: true,
+          started: false,
+          probes: [],
+          serviceCommandId: "cmd-service",
+          error: "port never opened",
+        },
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("REGRESSION");
+    expect(result.regressions.some((r) => r.kind === "runtime-startup")).toBe(true);
+  });
+
+  test("body hash changes only count when compareBody is enabled", () => {
+    const statusOnlySpec = makeProbeSpec(false);
+    const strictSpec = makeProbeSpec(true);
+    const statusOnly = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          makeExecution({
+            ref: "baseline",
+            httpStatus: 200,
+            status: "PASS",
+            probe: statusOnlySpec,
+            bodySha256: "aaa",
+          }),
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          makeExecution({
+            ref: "candidate",
+            httpStatus: 200,
+            status: "PASS",
+            probe: statusOnlySpec,
+            bodySha256: "bbb",
+          }),
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(statusOnly.policy.decision).toBe("VERIFIED");
+
+    const strict = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          makeExecution({
+            ref: "baseline",
+            httpStatus: 200,
+            status: "PASS",
+            probe: strictSpec,
+            bodySha256: "aaa",
+          }),
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          makeExecution({
+            ref: "candidate",
+            httpStatus: 200,
+            status: "PASS",
+            probe: strictSpec,
+            bodySha256: "bbb",
+          }),
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(strict.policy.decision).toBe("REGRESSION");
+  });
+
+  test("candidate tests UNVERIFIED is reported UNVERIFIED, not a false pass", () => {
+    const result = evaluatePolicy({
+      config: makeConfig({ requireRuntimeProbes: false }),
+      baseline: makeRun("baseline"),
+      candidate: makeRun("candidate", {
+        tests: makeTests({
+          status: "UNVERIFIED",
+          total: 0,
+          passed: 0,
+          failed: 0,
+          skippedReason: "no test script",
+        }),
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("UNVERIFIED");
+    expect(result.policy.coverage.unverified.join(" ")).toContain("tests");
+  });
+});
