@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { buildSafeEnv } from "./core/executor.js";
 
 export interface NodeTestSummary {
   total: number;
@@ -55,7 +56,8 @@ function run(cwd: string, args: string[]): { ok: boolean; output: string } {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, CI: "1" },
+      env: buildSafeEnv(),
+      timeout: 300_000,
       maxBuffer: 64 * 1024 * 1024,
     });
     return { ok: true, output };

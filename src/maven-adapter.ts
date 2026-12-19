@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildSafeEnv } from "./core/executor.js";
 
 export interface MavenNode {
   groupId: string;
@@ -40,16 +41,43 @@ export interface UpgradeImpactReport {
  * without hardcoded artifact names, and scans parent JAR classes (`jar tf` + `javap -c/-s`)
  * for broken binary linkage against upgraded transitive JARs.
  */
+export interface MavenRunResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
 export class MavenDependencyAdapter {
-  private m2Repo = path.join(os.homedir(), ".m2", "repository");
+  private m2Repo: string;
+  private runMaven?: (args: string[], cwd: string, timeoutMs?: number) => MavenRunResult;
+
+  constructor(options: {
+    m2Repo?: string;
+    runMaven?: (args: string[], cwd: string, timeoutMs?: number) => MavenRunResult;
+  } = {}) {
+    this.m2Repo = options.m2Repo ?? path.join(os.homedir(), ".m2", "repository");
+    this.runMaven = options.runMaven;
+  }
 
   resolveDependencyGraph(projectDir: string): MavenNode[] {
     const pomPath = path.join(projectDir, "pom.xml");
-    const output = execFileSync(
-      "mvn",
-      ["-f", pomPath, "dependency:tree", "-Dtokens=whitespace"],
-      { encoding: "utf8" }
-    );
+    const args = ["-f", pomPath, "dependency:tree", "-Dtokens=whitespace"];
+    let output: string;
+    if (this.runMaven) {
+      const result = this.runMaven(args, projectDir, 300_000);
+      if (!result.ok) {
+        throw new Error(`mvn dependency:tree failed: ${result.stderr || result.error || "unknown error"}`);
+      }
+      output = result.stdout;
+    } else {
+      output = execFileSync("mvn", args, {
+        encoding: "utf8",
+        env: buildSafeEnv(),
+        timeout: 300_000,
+        maxBuffer: 64 * 1024 * 1024,
+      });
+    }
 
     const nodes: MavenNode[] = [];
     const parentStack: Array<{ depth: number; coord: string }> = [];
@@ -155,6 +183,8 @@ export class MavenDependencyAdapter {
         return execFileSync("jar", ["tf", jarPath], {
           encoding: "utf8",
           maxBuffer: 256 * 1024 * 1024,
+          env: buildSafeEnv(),
+          timeout: 60_000,
         }).split("\n");
       } catch {
         return [];
@@ -183,6 +213,8 @@ export class MavenDependencyAdapter {
     const javap = spawnSync("javap", ["-cp", parentJar, "-c", ...parentClasses], {
       encoding: "utf8",
       maxBuffer: 128 * 1024 * 1024,
+      env: buildSafeEnv(),
+      timeout: 120_000,
       stdio: ["ignore", "pipe", "ignore"],
     });
     if (javap.status !== 0 || !javap.stdout) return [];
@@ -219,7 +251,12 @@ export class MavenDependencyAdapter {
           const targetInfo = execFileSync(
             "javap",
             ["-cp", targetJar, "-s", targetClassDot],
-            { encoding: "utf8" }
+            {
+              encoding: "utf8",
+              env: buildSafeEnv(),
+              timeout: 60_000,
+              maxBuffer: 64 * 1024 * 1024,
+            }
           );
           availableDescriptors = [];
           const infoLines = targetInfo.split("\n");

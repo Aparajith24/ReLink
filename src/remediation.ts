@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildSafeEnv } from "./core/executor.js";
 import { UpgradeImpactReport } from "./maven-adapter.js";
 import { DiscoveredRoute, SourceAnalysis } from "./java-source-analyzer.js";
 import { BaselineProbe, JavaUpgradeVerificationEngine } from "./verification-engine.js";
@@ -109,6 +110,8 @@ function bumpParentVersion(
   execFileSync("git", ["worktree", "add", "--detach", dir, candidateRef], {
     cwd: repoRoot,
     stdio: "pipe",
+    env: buildSafeEnv(),
+    timeout: 30_000,
   });
 
   try {
@@ -133,7 +136,12 @@ function bumpParentVersion(
       pom.slice(0, blockStart) + updatedBlock + pom.slice(blockEnd),
       "utf8"
     );
-    execFileSync("git", ["add", "pom.xml"], { cwd: dir, stdio: "pipe" });
+    execFileSync("git", ["add", "pom.xml"], {
+      cwd: dir,
+      stdio: "pipe",
+      env: buildSafeEnv(),
+      timeout: 15_000,
+    });
     execFileSync(
       "git",
       [
@@ -147,13 +155,20 @@ function bumpParentVersion(
         "-m",
         `relink: bump ${groupId}:${artifactId} to ${newVersion}`,
       ],
-      { cwd: dir, stdio: "pipe" }
+      { cwd: dir, stdio: "pipe", env: buildSafeEnv(), timeout: 30_000 }
     );
-    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+    return execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: dir,
+      encoding: "utf8",
+      env: buildSafeEnv(),
+      timeout: 15_000,
+    }).trim();
   } finally {
     execFileSync("git", ["worktree", "remove", "--force", dir], {
       cwd: repoRoot,
       stdio: "pipe",
+      env: buildSafeEnv(),
+      timeout: 30_000,
     });
   }
 }

@@ -1,8 +1,11 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { sha256 } from "./core/artifacts.js";
+import { buildSafeEnv, type ExecResult, type ExecutionEnvironment } from "./core/executor.js";
+import type { RefName } from "./core/types.js";
 import {
   MavenDependencyAdapter,
   MavenNode,
@@ -34,6 +37,11 @@ import {
   readPackageJson,
 } from "./node-adapter.js";
 
+
+function configTimeout(env?: ExecutionEnvironment): number {
+  return env?.mode === "docker" ? 10_000 : 10_000;
+}
+
 export interface GoldenValue {
   methodName: string;
   value: string;
@@ -46,12 +54,38 @@ export interface HttpCheckResult {
   expectedStatus: number;
   passed: boolean;
   errorMessage?: string;
+  durationMs?: number;
+  bodySha256?: string;
+}
+
+export interface EngineCommandEvent {
+  label: string;
+  ref?: RefName;
+  commitSha?: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  error?: string;
+  longRunning?: boolean;
+}
+
+export interface JavaEngineTelemetry {
+  onCommand(event: EngineCommandEvent): void;
 }
 
 export interface TestSummary {
   total: number;
   failed: number;
   failureText: string | null;
+  failures?: string[];
 }
 
 export interface RefVerifyResult {
@@ -93,6 +127,7 @@ interface SurefireClassResult {
   total: number;
   failed: number;
   failureText: string | null;
+  failures: string[];
 }
 
 function summarize(results: SurefireClassResult[]): TestSummary {
@@ -100,6 +135,7 @@ function summarize(results: SurefireClassResult[]): TestSummary {
     total: results.reduce((acc, r) => acc + r.total, 0),
     failed: results.reduce((acc, r) => acc + r.failed, 0),
     failureText: results.find((r) => r.failureText)?.failureText ?? null,
+    failures: Array.from(new Set(results.flatMap((r) => r.failures))),
   };
 }
 
@@ -129,11 +165,20 @@ function parseSurefire(projectDir: string): SurefireClassResult[] {
           .slice(0, 400)
       : null;
 
+    const failures: string[] = [];
+    const testcaseRegex = /<testcase\b[^>]*name="([^"]+)"[^>]*>([\s\S]*?)<\/testcase>/g;
+    let testcaseMatch: RegExpExecArray | null;
+    while ((testcaseMatch = testcaseRegex.exec(xml)) !== null) {
+      if (/<(failure|error)\b/.test(testcaseMatch[2])) {
+        failures.push(`${className}#${testcaseMatch[1]}`);
+      }
+    }
     results.push({
       className,
       total: Number(testsMatch?.[1] ?? "0"),
       failed: Number(failuresMatch?.[1] ?? "0") + Number(errorsMatch?.[1] ?? "0"),
       failureText,
+      failures,
     });
   }
 
@@ -141,51 +186,253 @@ function parseSurefire(projectDir: string): SurefireClassResult[] {
 }
 
 export class JavaUpgradeVerificationEngine {
-  private adapter = new MavenDependencyAdapter();
+  private adapter: MavenDependencyAdapter;
+  private refLabels = new Map<string, RefName>();
+  private telemetryContext?: { ref?: RefName; commitSha?: string };
 
   constructor(
     private repoRoot: string,
     private projectSubpath: string,
     private modules?: string[],
     private testFilter?: string,
-    private skipLinkage?: boolean
-  ) {}
+    private skipLinkage?: boolean,
+    private telemetry?: JavaEngineTelemetry,
+    private executionEnv?: ExecutionEnvironment,
+    private m2Repo?: string,
+    private setupCommand?: string[]
+  ) {
+    const docker = this.executionEnv?.mode === "docker" ? this.executionEnv : undefined;
+    this.adapter = new MavenDependencyAdapter({
+      m2Repo: this.m2Repo,
+      runMaven: docker
+        ? (args, cwd, timeoutMs) => {
+            if (!docker.runSync) {
+              return { ok: false, stdout: "", stderr: "", error: "Docker environment lacks runSync" };
+            }
+            const result = docker.runSync("mvn", args, {
+              cwd,
+              label: "mvn-dependency-tree",
+              timeoutMs: timeoutMs ?? 300_000,
+              ref: this.telemetryContext?.ref,
+              commitSha: this.telemetryContext?.commitSha,
+            });
+            return {
+              ok: result.ok,
+              stdout: result.stdout,
+              stderr: result.stderr,
+              error: result.error,
+            };
+          }
+        : undefined,
+    });
+  }
+
+  private runTool(
+    command: string,
+    args: string[],
+    options: {
+      cwd?: string;
+      label: string;
+      timeoutMs?: number;
+      ref?: RefName;
+      commitSha?: string;
+    }
+  ): {
+    ok: boolean;
+    stdout: string;
+    stderr: string;
+    exitCode: number | null;
+    signal: string | null;
+    timedOut: boolean;
+    durationMs: number;
+    error?: string;
+  } {
+    const startedAt = new Date().toISOString();
+    const startedMs = Date.now();
+    const cwd = options.cwd ?? this.repoRoot;
+    const docker = this.executionEnv?.mode === "docker" ? this.executionEnv : undefined;
+    if (docker && docker.runSync && command !== "git" && command !== "jar" && command !== "javap") {
+      const sandboxed: ExecResult = docker.runSync(command, args, {
+        cwd,
+        label: options.label,
+        timeoutMs: options.timeoutMs ?? 600_000,
+        ref: options.ref,
+        commitSha: options.commitSha,
+      });
+      this.telemetry?.onCommand({
+        label: options.label,
+        ref: options.ref ?? this.telemetryContext?.ref,
+        commitSha: options.commitSha ?? this.telemetryContext?.commitSha,
+        command,
+        args,
+        cwd,
+        startedAt: sandboxed.startedAt,
+        endedAt: sandboxed.endedAt,
+        durationMs: sandboxed.durationMs,
+        exitCode: sandboxed.exitCode,
+        signal: sandboxed.signal,
+        timedOut: sandboxed.timedOut,
+        stdout: sandboxed.stdout,
+        stderr: sandboxed.stderr,
+        ...(sandboxed.error ? { error: sandboxed.error } : {}),
+      });
+      return {
+        ok: sandboxed.ok,
+        stdout: sandboxed.stdout,
+        stderr: sandboxed.stderr,
+        exitCode: sandboxed.exitCode,
+        signal: sandboxed.signal,
+        timedOut: sandboxed.timedOut,
+        durationMs: sandboxed.durationMs,
+        error: sandboxed.error,
+      };
+    }
+    const result = spawnSync(command, args, {
+      cwd,
+      env: buildSafeEnv(),
+      encoding: "utf8",
+      timeout: options.timeoutMs ?? 600_000,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    const endedAt = new Date().toISOString();
+    const durationMs = Date.now() - startedMs;
+    const errorCode = result.error
+      ? (result.error as NodeJS.ErrnoException).code
+      : undefined;
+    const timedOut = errorCode === "ETIMEDOUT" || result.error?.message.includes("ETIMEDOUT") === true;
+    const error = result.error?.message;
+    const stdout = typeof result.stdout === "string" ? result.stdout : "";
+    const stderr = typeof result.stderr === "string" ? result.stderr : "";
+    const exitCode = typeof result.status === "number" ? result.status : null;
+    const signal = result.signal ?? null;
+    this.telemetry?.onCommand({
+      label: options.label,
+      ref: options.ref ?? this.telemetryContext?.ref,
+      commitSha: options.commitSha ?? this.telemetryContext?.commitSha,
+      command,
+      args,
+      cwd,
+      startedAt,
+      endedAt,
+      durationMs,
+      exitCode,
+      signal,
+      timedOut,
+      stdout,
+      stderr,
+      ...(error ? { error } : {}),
+    });
+    return {
+      ok: exitCode === 0 && !timedOut && !error,
+      stdout,
+      stderr,
+      exitCode,
+      signal,
+      timedOut,
+      durationMs,
+      error,
+    };
+  }
 
   private async withWorktree<T>(
     ref: string,
     fn: (ctx: { projectDir: string; commitSha: string }) => Promise<T> | T
   ): Promise<T> {
-    const commitSha = execFileSync("git", ["rev-parse", "--short", ref], {
-      cwd: this.repoRoot,
-      encoding: "utf8",
-    }).trim();
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `maven-verify-${commitSha}-`));
-
-    execFileSync("git", ["worktree", "add", "--detach", dir, ref], {
-      cwd: this.repoRoot,
-      stdio: "pipe",
-    });
-
-    try {
-      return await fn({ projectDir: path.join(dir, this.projectSubpath), commitSha });
-    } finally {
-      execFileSync("git", ["worktree", "remove", "--force", dir], {
+    const refName = this.refLabels.get(ref);
+    const resolved = this.runTool(
+      "git",
+      ["rev-parse", "--verify", `${ref}^{commit}`],
+      {
         cwd: this.repoRoot,
-        stdio: "pipe",
+        label: "git-resolve-ref",
+        ref: refName,
+        timeoutMs: 15_000,
+      }
+    );
+    const commitSha = resolved.stdout.trim();
+    if (!resolved.ok || !/^[0-9a-f]{40,64}$/i.test(commitSha)) {
+      throw new Error(
+        `cannot resolve git ref '${ref}': ${
+          resolved.stderr.trim() || resolved.error || "not a commit"
+        }`
+      );
+    }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `maven-verify-${commitSha.slice(0, 12)}-`));
+    const dir = path.join(tmp, "repo");
+    const previousContext = this.telemetryContext;
+    this.telemetryContext = { ref: refName, commitSha };
+    let added = false;
+    try {
+      const add = this.runTool(
+        "git",
+        ["worktree", "add", "--detach", dir, commitSha],
+        {
+          cwd: this.repoRoot,
+          label: "git-worktree-add",
+          ref: refName,
+          commitSha,
+          timeoutMs: 30_000,
+        }
+      );
+      if (!add.ok) {
+        throw new Error(
+          `git worktree add failed for ${commitSha}: ${add.stderr.trim() || add.error || "unknown error"}`
+        );
+      }
+      added = true;
+      this.executionEnv?.registerWorkspace(dir);
+      const projectDir = path.resolve(dir, this.projectSubpath);
+      if (this.setupCommand && this.setupCommand.length > 0) {
+        this.runTool(this.setupCommand[0], this.setupCommand.slice(1), {
+          cwd: projectDir,
+          label: "setup",
+          ref: refName,
+          commitSha,
+          timeoutMs: 120_000,
+        });
+      }
+      return await fn({ projectDir, commitSha });
+    } finally {
+      this.telemetryContext = previousContext;
+      if (added) {
+        this.runTool(
+          "git",
+          ["worktree", "remove", "--force", dir],
+          {
+            cwd: this.repoRoot,
+            label: "git-worktree-remove",
+            ref: refName,
+            commitSha,
+            timeoutMs: 30_000,
+          }
+        );
+      }
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      } catch {
+        // Best-effort removal; git worktree prune below reconciles metadata.
+      }
+      this.runTool("git", ["worktree", "prune"], {
+        cwd: this.repoRoot,
+        label: "git-worktree-prune",
+        ref: refName,
+        commitSha,
+        timeoutMs: 15_000,
       });
     }
   }
 
   private mvn(projectDir: string, args: string[]): boolean {
-    try {
-      execFileSync("mvn", ["-f", path.join(projectDir, "pom.xml"), ...args, "-q"], {
-        stdio: "pipe",
+    const result = this.runTool(
+      "mvn",
+      ["-f", path.join(projectDir, "pom.xml"), ...args, "-q"],
+      {
         cwd: projectDir,
-      });
-      return true;
-    } catch {
-      return false;
-    }
+        label: "mvn",
+        timeoutMs: 600_000,
+      }
+    );
+    return result.ok;
   }
 
   private runMvn(projectDir: string, extraArgs: string[]): boolean {
@@ -285,6 +532,8 @@ export class JavaUpgradeVerificationEngine {
     const results: HttpCheckResult[] = [];
     const statuses = new Map<string, number>();
     if (routes.length === 0) return { booted: true, results, statuses };
+    const serviceStartedAt = new Date().toISOString();
+    const serviceStartedMs = Date.now();
 
     const classpath = this.buildRuntimeClasspath(projectDir, mainClass);
     const launchArgs = springBoot
@@ -297,28 +546,58 @@ export class JavaUpgradeVerificationEngine {
           "--spring.docker.compose.enabled=false",
         ]
       : ["-cp", classpath, mainClass, String(port)];
-    const jvm = spawn("java", launchArgs, {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const docker = this.executionEnv?.mode === "docker" ? this.executionEnv : undefined;
+    const jvm = docker
+      ? undefined
+      : spawn("java", launchArgs, {
+          env: buildSafeEnv(),
+          stdio: ["ignore", "pipe", "pipe"],
+        });
 
     let stderrTail = "";
-    jvm.stderr.on("data", (chunk: Buffer) => {
+    jvm?.stderr.on("data", (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1500);
     });
 
     const baseUrl = `http://127.0.0.1:${port}`;
+    const service = docker
+      ? docker.startService("java", launchArgs, {
+          cwd: projectDir,
+          label: "java-service",
+          ref: this.telemetryContext?.ref,
+          commitSha: this.telemetryContext?.commitSha,
+        })
+      : undefined;
     try {
       const readyTimeoutMs = springBoot ? 45_000 : 10_000;
       const deadline = Date.now() + readyTimeoutMs;
       let ready = false;
       while (Date.now() < deadline) {
+        if (service?.hasExited) break;
         try {
-          await fetch(`${baseUrl}/`);
-          ready = true;
-          break;
+          if (service && docker) {
+            const response = await docker.httpRequest({
+              method: "GET",
+              url: `${baseUrl}/`,
+              timeoutMs: 1500,
+              service,
+            });
+            if (response.status !== null) {
+              ready = true;
+              break;
+            }
+          } else {
+            await fetch(`${baseUrl}/`);
+            ready = true;
+            break;
+          }
         } catch {
-          await sleep(150);
+          // retry until deadline
         }
+        await sleep(service ? 150 : 150);
+      }
+      if (service && !ready && service.hasExited) {
+        stderrTail = (service.stderr() || service.stdout() || stderrTail).slice(-1500);
       }
 
       if (!ready) {
@@ -343,6 +622,8 @@ export class JavaUpgradeVerificationEngine {
           goldenStatuses?.get(key) ?? 200;
         let status = 0;
         let bodySnippet = "";
+        let bodySha256Value: string | undefined;
+        const probeStartedMs = Date.now();
         try {
           const headers: Record<string, string> = {};
           let body: string | undefined;
@@ -354,13 +635,30 @@ export class JavaUpgradeVerificationEngine {
             headers["Content-Type"] = route.contentType ?? "application/json";
           }
 
-          const res = await fetch(`${baseUrl}${route.path}`, {
-            method: route.httpMethod,
-            headers: Object.keys(headers).length > 0 ? headers : undefined,
-            body,
-          });
-          status = res.status;
-          bodySnippet = (await res.text()).slice(0, 300);
+          if (service && docker) {
+            const observed = await docker.httpRequest({
+              method: route.httpMethod,
+              url: `${baseUrl}${route.path}`,
+              headers: Object.keys(headers).length > 0 ? headers : undefined,
+              body,
+              timeoutMs: configTimeout(this.executionEnv),
+              service,
+            });
+            if (observed.status === null) throw new Error(observed.error ?? "probe failed");
+            status = observed.status;
+            bodySha256Value = sha256(observed.body);
+            bodySnippet = observed.body.slice(0, 300);
+          } else {
+            const res = await fetch(`${baseUrl}${route.path}`, {
+              method: route.httpMethod,
+              headers: Object.keys(headers).length > 0 ? headers : undefined,
+              body,
+            });
+            status = res.status;
+            const responseBody = await res.text();
+            bodySha256Value = sha256(responseBody);
+            bodySnippet = responseBody.slice(0, 300);
+          }
         } catch (err) {
           bodySnippet = err instanceof Error ? err.message : String(err);
         }
@@ -376,12 +674,35 @@ export class JavaUpgradeVerificationEngine {
           errorMessage: unchanged
             ? undefined
             : bodySnippet.replace(/\s+/g, " ").slice(0, 300),
+          durationMs: Date.now() - probeStartedMs,
+          bodySha256: bodySha256Value,
         });
       }
 
       return { booted: true, results, statuses };
     } finally {
-      jvm.kill("SIGKILL");
+      if (service) {
+        await service.stop();
+      } else if (jvm) {
+        jvm.kill("SIGKILL");
+        this.telemetry?.onCommand({
+          label: "java-service",
+          ref: this.telemetryContext?.ref,
+          commitSha: this.telemetryContext?.commitSha,
+          command: "java",
+          args: launchArgs,
+          cwd: projectDir,
+          startedAt: serviceStartedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - serviceStartedMs,
+          exitCode: jvm.exitCode,
+          signal: "SIGKILL",
+          timedOut: false,
+          stdout: "",
+          stderr: stderrTail,
+          longRunning: true,
+        });
+      }
     }
   }
 
@@ -656,12 +977,17 @@ export class JavaUpgradeVerificationEngine {
     const packageJsonPath = this.projectSubpath === "." ? "package.json" : `${this.projectSubpath}/package.json`;
     const readAtRef = (ref: string) => {
       try {
-        return JSON.parse(
-          execFileSync("git", ["show", `${ref}:${packageJsonPath}`], {
+        const shown = this.runTool(
+          "git",
+          ["show", `${ref}:${packageJsonPath}`],
+          {
             cwd: this.repoRoot,
-            encoding: "utf8",
-          })
-        ) as Record<string, unknown>;
+            label: "git-show-package-json",
+            timeoutMs: 15_000,
+          }
+        );
+        if (!shown.ok) return null;
+        return JSON.parse(shown.stdout) as Record<string, unknown>;
       } catch {
         return null;
       }
@@ -735,6 +1061,11 @@ export class JavaUpgradeVerificationEngine {
     candidate: string,
     remediated?: string
   ): Promise<RunSummary> {
+    this.refLabels = new Map<string, RefName>([
+      [base, "baseline"],
+      [candidate, "candidate"],
+    ]);
+    if (remediated) this.refLabels.set(remediated, "remediated");
     const nodeProject = await this.withWorktree(base, ({ projectDir }) =>
       isNodeProject(projectDir)
     );
@@ -745,7 +1076,14 @@ export class JavaUpgradeVerificationEngine {
       skipLinkage: this.skipLinkage,
     });
 
-    const namespaces = extractNamespaces(this.collectChangedJars(impact));
+    let changedJars = this.collectChangedJars(impact);
+    if (impact.changes.length > 0 && changedJars.length === 0) {
+      await this.withWorktree(base, ({ projectDir }) => {
+        this.runMvn(projectDir, ["dependency:resolve"]);
+      });
+      changedJars = this.collectChangedJars(impact);
+    }
+    const namespaces = extractNamespaces(changedJars);
     const baselineScan = await this.withWorktree(base, ({ projectDir }) => ({
       analysis: this.analyzeProject(projectDir, namespaces),
       requests: this.deriveProjectRequests(projectDir),

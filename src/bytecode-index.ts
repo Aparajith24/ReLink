@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildSafeEnv } from "./core/executor.js";
 
 const ASM_VERSION = "9.7.1";
 const INDEXER_SOURCE = path.resolve(
@@ -77,7 +78,7 @@ function ensureAsmJar(): string {
     execFileSync(
       "mvn",
       ["dependency:get", `-Dartifact=org.ow2.asm:asm:${ASM_VERSION}`, "-q"],
-      { stdio: "pipe" }
+      { stdio: "pipe", env: buildSafeEnv(), timeout: 120_000 }
     );
   }
   return jar;
@@ -96,6 +97,8 @@ export function indexBytecode(inputs: string[]): BytecodeIndex {
     execFileSync("java", ["-cp", asmJar, INDEXER_SOURCE, "--out", outFile, ...inputs], {
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 64 * 1024 * 1024,
+      env: buildSafeEnv(),
+      timeout: 120_000,
     });
   } catch (err) {
     const stderr =
