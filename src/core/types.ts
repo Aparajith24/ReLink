@@ -1,0 +1,479 @@
+import type { ExecutionEnvironment } from "./executor.js";
+
+export type EcosystemId = "java-spring" | "node" | "python";
+export type ExecutorMode = "local" | "docker";
+export type DockerNetworkMode = "none" | "registry";
+export type ConfiguredEcosystem = "auto" | EcosystemId;
+export type RunMode = "real" | "demo";
+export type RefName = "baseline" | "candidate" | "remediated";
+
+/** Report-level status for an individual check. */
+export type CheckStatus = "PASS" | "FAIL" | "UNKNOWN" | "UNVERIFIED";
+
+/** Overall verification decision. Never a synonym for "no failure found". */
+export type PolicyDecisionValue =
+  | "VERIFIED"
+  | "REGRESSION"
+  | "INCONCLUSIVE"
+  | "UNVERIFIED";
+
+export type Capability =
+  | "dependency-diff"
+  | "bytecode-linkage"
+  | "route-graph"
+  | "build"
+  | "test"
+  | "runtime-probe"
+  | "ui-e2e"
+  | "device-smoke";
+
+export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
+
+export interface ProbeSpec {
+  name: string;
+  method: HttpMethod;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+  expectedStatus?: number;
+  compareBody: boolean;
+  source: string;
+}
+
+export interface DependencyChange {
+  ecosystem: EcosystemId;
+  name: string;
+  from: string;
+  to: string;
+  kind: string;
+}
+
+export interface CommandRecord {
+  id: string;
+  label: string;
+  ref?: RefName;
+  commitSha?: string;
+  command: string;
+  args: string[];
+  display: string;
+  cwd: string;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  stdoutSha256: string;
+  stderrSha256: string;
+  logArtifact?: string;
+  logSha256?: string;
+  error?: string;
+}
+
+export interface CheckOutcome {
+  id: string;
+  kind: "setup" | "install" | "build" | "test" | "runtime-start" | "runtime-probe" | "dependency-diff";
+  name: string;
+  ref: RefName;
+  status: CheckStatus;
+  commandId: string | null;
+  durationMs?: number;
+  reason?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface TestFailure {
+  name: string;
+  message?: string;
+}
+
+export interface TestOutcome {
+  status: CheckStatus;
+  ref?: RefName;
+  total: number;
+  passed: number;
+  failed: number;
+  failures: TestFailure[];
+  failureText: string | null;
+  commandId: string | null;
+  skippedReason?: string;
+}
+
+export interface ProbeExecution {
+  probe: ProbeSpec;
+  ref: RefName;
+  commitSha: string;
+  status: CheckStatus;
+  httpStatus: number | null;
+  bodySha256: string | null;
+  bodyBytes: number;
+  durationMs: number;
+  error?: string;
+  commandId?: string | null;
+}
+
+export interface RuntimeRefResult {
+  available: boolean;
+  started: boolean;
+  startedAt?: string;
+  startupDurationMs?: number;
+  probes: ProbeExecution[];
+  serviceCommandId?: string | null;
+  error?: string;
+  limitation?: string;
+}
+
+export interface RefRun {
+  refName: RefName;
+  gitRef: string;
+  commitSha: string;
+  setup?: CheckOutcome;
+  install?: CheckOutcome;
+  build: CheckOutcome;
+  tests: TestOutcome;
+  runtime?: RuntimeRefResult;
+  commands: CommandRecord[];
+  limitations: string[];
+  /** Adapter-specific structured details (e.g. Java reachability/coverage). */
+  details?: Record<string, unknown>;
+}
+
+export interface ProbeComparison {
+  probe: ProbeSpec;
+  baseline: ProbeExecution | null;
+  candidate: ProbeExecution | null;
+  remediated: ProbeExecution | null;
+  classification:
+    | "unchanged_pass"
+    | "unchanged_failure"
+    | "candidate_regression"
+    | "behavior_changed"
+    | "fixed"
+    | "unverified"
+    | "unknown";
+  status: CheckStatus;
+  reasons: string[];
+}
+
+export type RegressionKind =
+  | "build"
+  | "candidate-build"
+  | "test"
+  | "runtime-startup"
+  | "runtime-probe";
+
+export interface Regression {
+  id: string;
+  kind: RegressionKind;
+  name: string;
+  message: string;
+  baseline?: string;
+  candidate?: string;
+  commandId?: string | null;
+  probe?: string;
+}
+
+export interface CheckCoverage {
+  required: string[];
+  achieved: string[];
+  missing: string[];
+  unverified: string[];
+  incomplete: string[];
+}
+
+export interface PolicyDecisionRecord {
+  decision: PolicyDecisionValue;
+  reasons: string[];
+  coverage: CheckCoverage;
+  regressions: Regression[];
+  preExistingFailures: string[];
+}
+
+export interface StateTransition {
+  from: RunState;
+  to: RunState;
+  at: string;
+  note?: string;
+}
+
+export type RunState =
+  | "created"
+  | "validating"
+  | "preparing"
+  | "verifying"
+  | "analyzing"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface EnvironmentEvidence {
+  platform: string;
+  arch: string;
+  executor: ExecutorMode;
+  toolVersions: Record<string, string>;
+  sandbox: "none" | "docker";
+  sandboxNote: string;
+  image?: string;
+  network?: DockerNetworkMode;
+  limits?: {
+    cpus: number;
+    memoryMb: number;
+    pidsLimit: number;
+    readOnlyRootfs: boolean;
+    tmpfsSizeMb: number;
+  };
+}
+
+export interface GraphEntity {
+  id: string;
+  type:
+    | "repository"
+    | "commit"
+    | "dependency"
+    | "verification_run"
+    | "test"
+    | "probe"
+    | "route"
+    | "regression"
+    | "policy_decision"
+    | "evidence_artifact"
+    | "finding"
+    | "vulnerability"
+    | "code_symbol"
+    | "service"
+    | "remediation";
+  attributes: Record<string, unknown>;
+}
+
+export interface GraphRelation {
+  from: string;
+  to: string;
+  type:
+    | "compares"
+    | "changed_dependency"
+    | "executes"
+    | "exercises"
+    | "observed_during"
+    | "supports"
+    | "contains"
+    | "produced";
+  attributes?: Record<string, unknown>;
+}
+
+export interface BehaviourGraph {
+  schemaVersion: "relink.behavior-graph.v1";
+  entities: GraphEntity[];
+  relations: GraphRelation[];
+}
+
+export interface EvidenceArtifacts {
+  reportPath?: string;
+  summaryPath?: string;
+  evidencePath?: string;
+  artifactDir?: string;
+  reportSha256?: string;
+  summarySha256?: string;
+}
+
+export interface RouteEvidence {
+  method: string;
+  path: string;
+  handler?: string | null;
+  status?: string;
+  verifiable?: boolean;
+  unverifiedReason?: string | null;
+  reachableMethods?: number;
+  coveredMethods?: number;
+  changedReferences?: string[];
+}
+
+export interface RemediationEvidence {
+  parent: string;
+  from: string;
+  to: string;
+  commit: string;
+  buildOk: boolean;
+  testsFailed: number;
+  failedProbes: number;
+  verified: boolean;
+}
+
+export interface RunEvidence {
+  schemaVersion: "relink.evidence.v1";
+  runId: string;
+  createdAt: string;
+  mode: RunMode;
+  ecosystem: EcosystemId;
+  serviceName?: string;
+  stateHistory: StateTransition[];
+  repository: {
+    root: string;
+    projectSubpath: string;
+    baseRef: string;
+    candidateRef: string;
+    remediatedRef?: string;
+    baseCommit: string;
+    candidateCommit: string;
+    remediatedCommit?: string;
+  };
+  config: {
+    ecosystem: EcosystemId;
+    configFile?: string;
+    configSha256: string;
+    configSources: string[];
+    verification: VerificationConfig;
+    commands: CommandConfig;
+    runtime: RuntimeConfigSnapshot;
+    probes: ProbeSpec[];
+    java: JavaConfigSnapshot;
+    node: NodeConfigSnapshot;
+    python: PythonConfigSnapshot;
+    execution: ExecutionConfigSnapshot;
+    secrets: Record<string, SecretReference>;
+  };
+  environment: EnvironmentEvidence;
+  capabilities: Capability[];
+  dependencyChanges: DependencyChange[];
+  checks: CheckOutcome[];
+  tests: TestOutcome[];
+  probes: ProbeExecution[];
+  probeComparisons: ProbeComparison[];
+  routeEvidence: RouteEvidence[];
+  remediation: RemediationEvidence[];
+  regressions: Regression[];
+  preExistingFailures: string[];
+  policy: PolicyDecisionRecord;
+  limitations: string[];
+  commands: CommandRecord[];
+  artifacts: EvidenceArtifacts;
+  behaviorGraph: BehaviourGraph;
+}
+
+// ---------------------------------------------------------------------------
+// Configuration types
+// ---------------------------------------------------------------------------
+
+export interface CommandConfig {
+  setup?: string[];
+  install?: string[];
+  build?: string[];
+  test?: string[];
+}
+
+export interface VerificationConfig {
+  requireBuild: boolean;
+  requireTests: boolean;
+  requireRuntimeProbes: boolean;
+  failOnRegression: boolean;
+  failOnUnverified: boolean;
+}
+
+export interface RuntimeConfigSnapshot {
+  command?: string[];
+  port?: number;
+  portEnv: string;
+  readyPath: string;
+  startupTimeoutMs: number;
+  probeTimeoutMs: number;
+  env: Record<string, string>;
+}
+
+export interface JavaConfigSnapshot {
+  modules: string[];
+  testFilter?: string;
+  skipLinkage: boolean;
+  remediate: boolean;
+}
+
+export interface NodeConfigSnapshot {
+  packageManager?: "npm" | "pnpm" | "yarn" | "bun";
+}
+
+export interface PythonConfigSnapshot {
+  executable: string;
+  testRunner: "auto" | "pytest" | "unittest";
+}
+
+export interface ExecutionConfigSnapshot {
+  mode: ExecutorMode;
+  image: string;
+  network: DockerNetworkMode;
+  cpus: number;
+  memoryMb: number;
+  pidsLimit: number;
+  tmpfsSizeMb: number;
+  readOnlyRootfs: boolean;
+}
+
+export interface SecretReference {
+  fromEnv: string;
+}
+
+export interface OutputsConfigSnapshot {
+  report: string;
+  summary: string | null;
+  evidence: string;
+  artifactsDir: string;
+}
+
+export interface NormalizedConfig {
+  version: 1;
+  repo: string;
+  project: string;
+  ecosystem: EcosystemId;
+  base: string;
+  candidate: string;
+  remediated?: string;
+  commands: CommandConfig;
+  runtime: RuntimeConfigSnapshot;
+  probes: ProbeSpec[];
+  java: JavaConfigSnapshot;
+  node: NodeConfigSnapshot;
+  python: PythonConfigSnapshot;
+  verification: VerificationConfig;
+  outputs: OutputsConfigSnapshot;
+  execution: ExecutionConfigSnapshot;
+  secrets: Record<string, SecretReference>;
+  timeoutMs: number;
+  serviceName?: string;
+  configFile?: string;
+  configSha256: string;
+  configSources: string[];
+}
+
+export interface AdapterContext {
+  repoRoot: string;
+  projectDir: string;
+  config: NormalizedConfig;
+  runId: string;
+  mode: RunMode;
+  refName: RefName;
+  gitRef: string;
+  commitSha: string;
+  env: ExecutionEnvironment;
+  secretValues?: Record<string, string>;
+}
+
+export interface VerificationAdapter {
+  readonly id: EcosystemId;
+  capabilities(runContext?: { projectDir: string; config: NormalizedConfig }): Capability[];
+  verifyRef(context: AdapterContext): Promise<RefRun>;
+  diffDependencies(
+    baselineDir: string,
+    candidateDir: string,
+    config: NormalizedConfig
+  ): Promise<DependencyChange[]>;
+}
+
+export interface VerificationResult {
+  runId: string;
+  mode: RunMode;
+  ecosystem: EcosystemId;
+  config: NormalizedConfig;
+  evidence: RunEvidence;
+  evidencePath: string;
+  reportPath: string;
+  summaryPath: string | null;
+  reportMarkdown: string;
+  summaryJson: Record<string, unknown>;
+}
