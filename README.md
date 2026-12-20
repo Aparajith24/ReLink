@@ -12,6 +12,49 @@ returning `500`. Relink runs both versions and reports that runtime regression.
 It is not a vulnerability scanner and does not merge code. It is built for dependency-upgrade pull
 requests from tools such as Dependabot, Renovate, Snyk or manual changes.
 
+## Quick start
+
+### Try the demo (no Docker required)
+
+Requires Bun 1.4+, Java 21+ and Maven 3.9+ (for the bundled demo fixture):
+
+```bash
+bun install
+bun run demo
+```
+
+`bun run demo` is the explicit `--demo --executor local` fixture path. It creates an ephemeral
+Java SnakeYAML project, runs baseline/candidate/remediated verification, and writes
+`relink-report.md`, `relink-summary.json` and `relink-evidence.json` in the current directory.
+Expected result: `REGRESSION` (`POST /api/invoices/export-yaml`: `200 → 500`, remediated `200`).
+The local executor is not sandboxed; use Docker for real repositories.
+
+### Install the `relink` command
+
+```bash
+git clone https://github.com/Aparajith24/ReLink.git
+cd ReLink
+bun install
+bun run build:npm
+bun link          # or: npm link
+relink --help
+```
+
+Then from a project directory:
+
+```bash
+relink --config relink.config.json --fail-on-regression --fail-on-unverified
+```
+
+### Set up the Docker sandbox
+
+```bash
+bun run docker:build
+```
+
+The default executor uses these local images; without them, Docker commands report a preflight
+error. See [Setup](#setup) for the image list and full configuration.
+
 ## Current capabilities
 
 - Explicit validated JSON configuration (refs, commands/probe/runtime env, readiness, dependency
@@ -289,16 +332,50 @@ Each result also carries structured classifications: `PRE_EXISTING_FAILURE`, `CA
 A passing build or test suite without runtime probes is **not** a verified behavior pass.
 Pre-existing baseline failures are recorded separately and never blamed on the candidate.
 
-The controlled test suite covers runtime regressions (Node, Flask/Python, Java Maven and Gradle),
-pre-existing failure attribution, monorepo services, submodule preparation, secret redaction,
-Docker isolation/cleanup and the four-state policy. The fixture suite is the primary source of
-truth; real-repository results depend on the configured service command, readiness check and
-probes.
+## Validation results
 
-Validation snapshot: the automated suite passes **60 tests** across 8 files, including Docker
-fixtures. Real public dependency PRs validated during development included a NestJS starter Vite
-upgrade, a Render FastAPI workflow example, and a Spring Boot ThermoHub parent upgrade, all with
-live baseline/candidate HTTP probes.
+### Automated checks
+
+| Check | Result |
+| --- | --- |
+| `bun run typecheck` | Pass |
+| `bun run test` | **60 pass, 0 fail**; 407 `expect()` calls across 8 files; ~145s with Docker fixtures |
+| `bun run build:npm` | Pass; bundled `dist/cli.js` |
+| `npm pack --dry-run` | Pass; 6 files, 101.3 kB tarball |
+| `mvn -q -f maven-plugin/pom.xml package -DskipTests` | Pass |
+
+The test files cover config/validation, state transitions, policy/classification, evidence and
+behavior graph, probe derivation, secrets/redaction, monorepo services, submodule preparation,
+Docker isolation/timeout/cleanup, and controlled regression fixtures.
+
+### Controlled regression fixtures
+
+| Fixture | Result |
+| --- | --- |
+| Node/TypeScript runtime regression | Existing tests pass on both refs; candidate HTTP endpoint returns `500` vs baseline `200`; policy `REGRESSION` |
+| Python Flask runtime regression | Existing tests pass on both refs in Docker; candidate endpoint returns `500` vs baseline `200`; policy `REGRESSION` |
+| Java/Spring Maven SnakeYAML | Maven tests pass on both refs; `POST /api/invoices/export-yaml` returns `200 → 500 → 200` for baseline/candidate/remediated; policy `REGRESSION` |
+| Java/Spring Gradle runtime fixture | Candidate endpoint returns `500` vs baseline `200`; policy `REGRESSION` in Docker |
+| Pre-existing failure fixture | Failures present on baseline and candidate are classified as `PRE_EXISTING_FAILURE` / `INCONCLUSIVE`, not attributed to the candidate |
+| Docker isolation/cleanup fixture | Host secrets/files are unavailable inside the container; default network denies egress; timeouts remove containers; worktrees are cleaned up; logs are secret-redacted |
+
+### Real dependency PR validation
+
+| Public PR | Stack | Result | Runtime evidence |
+| --- | --- | --- | --- |
+| `nestjs/typescript-starter#397` — Vite lockfile upgrade | Node/TS | `VERIFIED` | `GET /` `200 / 200` with body comparison; ~20.6s |
+| `render-examples/render-workflows-examples-python#47` — FastAPI `0.165.0 → 0.165.2` | Python | `VERIFIED` | `GET /healthz` `200 / 200`; `GET /jobs/not-a-run` expected `404 / 404`; ~12.5s |
+| `aradovanJava/thermohub-cra-demo#11` — Spring Boot parent `4.1.2 → 4.2.0` | Java/Spring | `VERIFIED` | `GET /actuator/health` `200 / 200`; authenticated `GET /api/devices` `200 / 200` with equal body SHA-256; Maven module tests `3/3` passed on both refs; ~70s |
+
+A separate 16-PR Dependabot benchmark across Node, Python and Java produced **7 `VERIFIED`, 2
+`REGRESSION`, 7 `INCONCLUSIVE` and 0 tool errors** after pipeline hardening; dependency changes
+were detected in **16/16** runs. That benchmark used library/broken-baseline repositories with no
+configured runtime service, so it produced **0 live runtime probes**; average runtime was 103.8s
+(median 68.5s, max 363s). The three application PRs above are the live-probe validation.
+
+Real-repository outcomes depend on the configured service command, readiness check and probes.
+The fixture suite is the primary source of truth; absent coverage is reported as `UNVERIFIED`, not
+claimed as safe.
 
 ## Evidence outputs
 
