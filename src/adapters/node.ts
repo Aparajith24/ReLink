@@ -153,6 +153,12 @@ function runtimeCommand(
   if (manifest?.scripts?.start) {
     return { command: runScriptCommand(manager, "start", "start"), source: "package.json#scripts.start" };
   }
+  if (manifest?.scripts?.["start:prod"]) {
+    return {
+      command: runScriptCommand(manager, "start:prod", "start"),
+      source: "package.json#scripts.start:prod",
+    };
+  }
   if (manifest?.main && /\.(?:[cm]?js)$/.test(manifest.main)) {
     return { command: ["node", manifest.main], source: "package.json#main" };
   }

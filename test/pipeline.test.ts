@@ -7,6 +7,7 @@ import { loadConfig } from "../src/core/config.js";
 import { buildVerificationPlan } from "../src/core/plan.js";
 import { runVerification } from "../src/core/engine.js";
 import { initializeSubmodules } from "../src/core/git.js";
+import { indexBytecode } from "../src/bytecode-index.js";
 import type { ExecutionEnvironment } from "../src/core/executor.js";
 import { diffMavenPomDeclarations } from "../src/maven-pom-dependencies.js";
 import { classifyFailures } from "../src/core/classification.js";
@@ -143,6 +144,12 @@ describe("dependency discovery depth", () => {
     const changes = diffMavenPomDeclarations(base, cand);
     expect(changes.some((change) => change.artifactId === "spring-boot-starter-aop" && change.from === "3.5.16" && change.to === "4.2.0")).toBe(true);
     expect(changes.some((change) => change.kind === "property" && change.artifactId === "spring.version")).toBe(true);
+  });
+});
+
+describe("bytecode index safety", () => {
+  test("empty input returns an empty index without invoking Java", () => {
+    expect(indexBytecode([])).toEqual({ classes: [] });
   });
 });
 
