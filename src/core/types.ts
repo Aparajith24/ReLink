@@ -82,6 +82,72 @@ export interface RuntimeDependencyConfig {
   startupTimeoutMs?: number;
 }
 
+export type AssertionValueType =
+  | "string"
+  | "number"
+  | "boolean"
+  | "object"
+  | "array"
+  | "null";
+
+export interface StatusAssertion {
+  type: "status";
+  equals: number;
+}
+
+export interface JsonPathAssertion {
+  type: "json-path";
+  path: string;
+  equals?: unknown;
+  notEquals?: unknown;
+  valueType?: AssertionValueType;
+  exists?: boolean;
+}
+
+export type ProbeAssertion = StatusAssertion | JsonPathAssertion;
+
+export interface ProbeAssertionResult {
+  type: "status" | "json-path";
+  passed: boolean;
+  message: string;
+  path?: string;
+  expected?: unknown;
+  actual?: unknown;
+  actualType?: AssertionValueType;
+}
+
+export interface ProbeNormalizeRegex {
+  pattern: string;
+  replacement?: string;
+  flags?: string;
+}
+
+export interface ProbeNormalize {
+  jsonPaths?: string[];
+  regex?: ProbeNormalizeRegex[];
+}
+
+export interface LatencyStats {
+  samples: number;
+  minMs: number;
+  maxMs: number;
+  meanMs: number;
+  medianMs: number;
+  p95Ms: number;
+}
+
+export interface ProbeSample {
+  attempt: number;
+  httpStatus: number | null;
+  status: CheckStatus;
+  durationMs: number;
+  bodySha256: string | null;
+  normalizedBodySha256?: string | null;
+  bodyBytes: number;
+  failureReason?: string;
+  error?: string;
+}
+
 export interface ProbeSpec {
   name: string;
   method: HttpMethod;
@@ -90,6 +156,10 @@ export interface ProbeSpec {
   body?: string;
   expectedStatus?: number;
   compareBody: boolean;
+  assertions?: ProbeAssertion[];
+  repeat?: number;
+  normalize?: ProbeNormalize;
+  maxLatencyDeltaMs?: number;
   source: string;
 }
 
@@ -159,8 +229,12 @@ export interface ProbeExecution {
   status: CheckStatus;
   httpStatus: number | null;
   bodySha256: string | null;
+  normalizedBodySha256?: string | null;
   bodyBytes: number;
   durationMs: number;
+  latency?: LatencyStats;
+  samples?: ProbeSample[];
+  assertionResults?: ProbeAssertionResult[];
   error?: string;
   commandId?: string | null;
   request?: {
@@ -339,6 +413,57 @@ export interface BehaviourGraph {
   relations: GraphRelation[];
 }
 
+export interface HistoricalProbeStats {
+  key: string;
+  name: string;
+  method: HttpMethod;
+  path: string;
+  executions: number;
+  passes: number;
+  failures: number;
+  baselineFailures: number;
+  candidateFailures: number;
+  regressions: number;
+  lastStatus?: CheckStatus;
+  lastDecision?: PolicyDecisionValue;
+  lastSeenAt?: string;
+}
+
+export interface HistoricalDependencyStats {
+  key: string;
+  ecosystem: EcosystemId;
+  name: string;
+  changes: number;
+  lastFrom: string;
+  lastTo: string;
+  lastDecision?: PolicyDecisionValue;
+  lastSeenAt?: string;
+}
+
+export interface HistoricalRegressionRecord {
+  key: string;
+  kind: string;
+  name: string;
+  probe?: string;
+  routeKey?: string;
+  count: number;
+  lastMessage: string;
+  lastSeenAt?: string;
+}
+
+export interface HistoricalContext {
+  schemaVersion: "relink.history.v1";
+  sourceDir?: string;
+  repositoryRoot: string;
+  projectSubpath: string;
+  priorRuns: number;
+  probes: HistoricalProbeStats[];
+  dependencies: HistoricalDependencyStats[];
+  regressions: HistoricalRegressionRecord[];
+  recommendations: string[];
+  graph?: BehaviourGraph;
+}
+
 export interface EvidenceArtifacts {
   reportPath?: string;
   summaryPath?: string;
@@ -405,6 +530,7 @@ export interface RunEvidence {
     python: PythonConfigSnapshot;
     execution: ExecutionConfigSnapshot;
     secrets: Record<string, SecretReference>;
+    historyDir?: string;
   };
   environment: EnvironmentEvidence;
   capabilities: Capability[];
@@ -423,6 +549,7 @@ export interface RunEvidence {
   commands: CommandRecord[];
   artifacts: EvidenceArtifacts;
   behaviorGraph: BehaviourGraph;
+  history?: HistoricalContext;
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +680,7 @@ export interface NormalizedConfig {
   configFile?: string;
   configSha256: string;
   configSources: string[];
+  historyDir?: string;
 }
 
 export interface AdapterContext {
@@ -566,6 +694,7 @@ export interface AdapterContext {
   commitSha: string;
   env: ExecutionEnvironment;
   secretValues?: Record<string, string>;
+  history?: HistoricalContext;
 }
 
 export interface VerificationAdapter {

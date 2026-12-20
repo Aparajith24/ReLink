@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { makeTempDir, removeDir, writeFiles } from "./helpers.js";
 import { deriveNodeProbes, derivePythonProbes } from "../src/adapters/probes.js";
+import {
+  evaluateProbeAssertions,
+  normalizeResponseBody,
+  parseJsonPath,
+  summarizeLatency,
+} from "../src/core/assertions.js";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -71,6 +77,98 @@ client.post("/api/ignored-post")
     expect(probes.find((probe) => probe.path === "/api/from-test")?.source).toContain(
       "derived:test:tests/test_api.py"
     );
+  });
+});
+
+describe("semantic probe assertions", () => {
+  const baseProbe = {
+    name: "account",
+    method: "GET" as const,
+    path: "/account",
+    compareBody: false,
+    source: "config",
+  };
+
+  test("evaluates status and JSON-path assertions", () => {
+    const probe = {
+      ...baseProbe,
+      assertions: [
+        { type: "status" as const, equals: 200 },
+        { type: "json-path" as const, path: "$.status", equals: "ACTIVE" },
+        { type: "json-path" as const, path: "$.balance", valueType: "number" as const },
+        { type: "json-path" as const, path: "$.items[0].id", exists: true },
+      ],
+    };
+    const body = JSON.stringify({
+      status: "ACTIVE",
+      balance: 42.5,
+      items: [{ id: "acct-1" }],
+    });
+    const passed = evaluateProbeAssertions(probe, 200, body);
+    expect(passed.passed).toBe(true);
+    expect(passed.results).toHaveLength(4);
+    expect(passed.results.every((result) => result.passed)).toBe(true);
+
+    const failed = evaluateProbeAssertions(
+      probe,
+      200,
+      JSON.stringify({ status: "FROZEN", balance: "42", items: [] })
+    );
+    expect(failed.passed).toBe(false);
+    expect(failed.failureReason).toContain("ACTIVE");
+    expect(failed.results.filter((result) => !result.passed).length).toBe(3);
+  });
+
+  test("handles missing paths, invalid JSON, exists=false, and legacy status fallback", () => {
+    const probe = {
+      ...baseProbe,
+      assertions: [
+        { type: "json-path" as const, path: "$.missing", exists: false },
+        { type: "json-path" as const, path: "$.status", equals: "ACTIVE" },
+      ],
+    };
+    const result = evaluateProbeAssertions(probe, 200, JSON.stringify({ status: "ACTIVE" }));
+    expect(result.passed).toBe(true);
+    const invalid = evaluateProbeAssertions(probe, 200, "not json");
+    expect(invalid.passed).toBe(false);
+    expect(invalid.failureReason).toContain("not valid JSON");
+    const legacy = evaluateProbeAssertions(baseProbe, 500, "");
+    expect(legacy.passed).toBe(false);
+    expect(legacy.results[0].message).toContain("HTTP status < 400");
+  });
+
+  test("normalizes dynamic JSON paths and regexes before body comparison", () => {
+    const normalize = {
+      jsonPaths: ["$.requestId", "$.nested.timestamp"],
+      regex: [{ pattern: "generated-[0-9]+", replacement: "generated-X" }],
+    };
+    const first = JSON.stringify({
+      requestId: "req-1",
+      status: "ACTIVE",
+      nested: { b: 2, a: 1, timestamp: 123 },
+      note: "generated-99",
+    });
+    const second = JSON.stringify({
+      status: "ACTIVE",
+      nested: { a: 1, b: 2, timestamp: 999 },
+      note: "generated-7",
+      requestId: "req-2",
+    });
+    expect(normalizeResponseBody(first, normalize)).toBe(
+      normalizeResponseBody(second, normalize)
+    );
+    expect(parseJsonPath("$['a-b'].items[0].id")).toEqual(["a-b", "items", 0, "id"]);
+    expect(() => parseJsonPath("$.__proto__.x")).toThrow(/forbidden property/);
+  });
+
+  test("summarizes latency distributions", () => {
+    const stats = summarizeLatency([40, 10, 30, 20, 50]);
+    expect(stats.samples).toBe(5);
+    expect(stats.minMs).toBe(10);
+    expect(stats.maxMs).toBe(50);
+    expect(stats.medianMs).toBe(30);
+    expect(stats.meanMs).toBe(30);
+    expect(stats.p95Ms).toBe(50);
   });
 });
 
