@@ -14,8 +14,8 @@ requests from tools such as Dependabot, Renovate, Snyk or manual changes.
 
 ## Current capabilities
 
-- Explicit validated JSON configuration (refs, commands, probes, runtime, limits, secrets,
-  per-service multi-project config).
+- Explicit validated JSON configuration (refs, commands/probe/runtime env, readiness, dependency
+  services, limits, secrets, per-service multi-project config).
 - Baseline/candidate/repaired verification with four-state checks
   (`PASS`, `FAIL`, `UNKNOWN`, `UNVERIFIED`) and four policy decisions
   (`VERIFIED`, `REGRESSION`, `INCONCLUSIVE`, `UNVERIFIED`).
@@ -33,9 +33,16 @@ requests from tools such as Dependabot, Renovate, Snyk or manual changes.
     loopback works without exposing the container network.
 - **Local executor** for explicit dev-only/offline use (`--executor local` or
   `execution.mode: "local"`). It is not sandboxed and is clearly labelled in evidence.
+- Preflight verification plan (`relink.plan.v1`) before execution: projects, dependency files,
+  resolved commands, runtime/health requirements, available probes, expected coverage and blockers.
+- Staged runtime lifecycle evidence (prepare, start, readiness, probes, stop, cleanup) with
+  HTTP or TCP readiness, configurable runtime dependencies, request/response hashes, assertions,
+  timing and failure reasons.
 - Structured evidence (`relink.evidence.v1`), summary JSON (`relink.summary.v2`), Markdown report,
-  hashed command logs, failure record (`relink.failure.v1`) and a typed
+  hashed command logs, setup diagnostics, failure record (`relink.failure.v1`) and a typed
   `relink.behavior-graph.v1` projection.
+- Failure classification: `PRE_EXISTING_FAILURE`, `CANDIDATE_REGRESSION`, `ENVIRONMENT_FAILURE`,
+  `TOOL_FAILURE`, `TEST_INSTABILITY`, `SECURITY_UNRESOLVED`, `UNVERIFIED`.
 - GitHub composite Action, Maven plugin wrapper and a CLI (`relink`) with explicit `--demo`.
 - Automated tests covering config, state/policy, evidence, probes, secrets, monorepo services,
   Docker isolation/cleanup, and controlled Node/Python/Flask/Java Maven/Java Gradle fixtures.
@@ -44,10 +51,10 @@ requests from tools such as Dependabot, Renovate, Snyk or manual changes.
 
 | Stack | Build / test | Dependency diff | Probes / runtime | Scope and honest gaps |
 | --- | --- | --- | --- | --- |
-| **JavaScript / TypeScript** | npm/pnpm/yarn/bun install detection, configured build/test, `node --check` fallback, Jest/Vitest/Mocha/node:test output parsing | `package.json` dependency sections (no lockfile transitive diff yet) | Configured + derived GET/HEAD probes from Express/Fastify-style route calls, Nest `@Get`/`@Head`, Next route handlers, OpenAPI/Swagger JSON/YAML (simple YAML subset), test requests; runtime HTTP comparison | No React/Playwright/browser, React Native, Electron or lockfile graph diff; Node services only |
-| **Python** | Configured build/test, `python3 -m compileall`, pytest/unittest auto-discovery/output parsing | `requirements*.txt` and basic `pyproject.toml` (no lockfile resolver) | Configured + derived GET/HEAD probes from Flask/FastAPI decorators, Flask `route(methods=...)`, Django `path()`/`url()` (template-free), OpenAPI, test client requests; runtime HTTP comparison | Explicit `commands.install` required for dependencies; no automatic venv creation; no deep FastAPI/Django fixture/model support yet |
+| **JavaScript / TypeScript** | npm/pnpm/yarn/bun install detection (workspace-root aware), configured build/test, `node --check` fallback, Jest/Vitest/Mocha/node:test output parsing | Recursive workspace/nested `package.json` manifests; `package-lock.json` package version diffs and pnpm/yarn/bun lockfile change hashes | Configured + derived GET/HEAD probes from Express/Fastify-style route calls, Nest `@Get`/`@Head`, Next route handlers, OpenAPI/Swagger JSON/YAML (simple YAML subset), test requests; runtime HTTP comparison | No React/Playwright/browser, React Native or Electron; Node services only |
+| **Python** | Configured build/test, `python3 -m compileall`, pytest/unittest auto-discovery/output parsing; explicit `commands.install` (now with `commands.env`) | Recursive requirements/constraints files (includes/`-r`/`-c`), `pyproject.toml` PEP 621 dependencies, optional groups, dependency groups, Poetry tables and `setup.cfg` install_requires | Configured + derived GET/HEAD probes from Flask/FastAPI decorators, Flask `route(methods=...)`, Django `path()`/`url()` (template-free), OpenAPI, test client requests; runtime HTTP comparison | No automatic venv creation/lockfile resolver; no deep FastAPI/Django fixture/model support yet |
 | **Java / Spring (Maven)** | `mvn test` / `test-compile`, Surefire XML, JaCoCo, narrow generated JUnit probe/regression tests | Maven dependency tree diff, JAR/bytecode linkage (ASM + `javap`), parent-bump remediation experiments | Spring MVC route → controller/service graph, test-derived requests, live HTTP probes; source route discovery for `HttpServer` fixtures | Maven only (no Kotlin source/WebFlux/Testcontainers fixture startup); analysis helpers (`jar`/`javap`/ASM) still run on host artifacts; Gradle deep linkage not covered |
-| **Java / Spring (Gradle)** | Gradle `classes/testClasses` and `test` with JUnit XML parsing (configured commands override) | Direct manifest dependency-line diff (`implementation`, `api`, `compileOnly`, `runtimeOnly`, test configurations) | Configured + source-derived GET/HEAD probes; runtime HTTP comparison | Manifest-line diff only (no resolved dependency graph), no bytecode/JAR linkage; Gradle projects without `pom.xml` are dispatched to this lightweight adapter |
+| **Java / Spring (Gradle)** | Gradle `classes/testClasses` and `test` with JUnit XML parsing (configured commands override) | Recursive build-file manifest dependency diffs (`implementation`, `api`, `compileOnly`, `runtimeOnly`, test configurations) across multi-module builds | Configured + source-derived GET/HEAD probes; runtime HTTP comparison | Manifest-line diff only (no resolved dependency graph), no bytecode/JAR linkage; Gradle projects without `pom.xml` are dispatched to this lightweight adapter |
 
 Anything not listed above is not claimed as supported.
 
@@ -109,6 +116,7 @@ Create `relink.config.json`:
     "readOnlyRootfs": true
   },
   "commands": {
+    "env": { "NODE_ENV": "test" },
     "setup": ["node", "scripts/prepare-fixture.js"],
     "install": ["npm", "ci"],
     "build": ["npm", "run", "build"],
@@ -119,9 +127,19 @@ Create `relink.config.json`:
     "port": 4100,
     "portEnv": "PORT",
     "readyPath": "/health",
+    "readiness": { "type": "http", "path": "/health", "expectedStatus": 200 },
     "startupTimeoutMs": 30000,
     "probeTimeoutMs": 10000,
-    "env": { "API_TOKEN": "${secret:API_TOKEN}" }
+    "env": { "API_TOKEN": "${secret:API_TOKEN}" },
+    "dependencies": [
+      {
+        "name": "cache",
+        "command": ["node", "dependency-server.js"],
+        "portEnv": "DEP_PORT",
+        "readiness": { "type": "tcp" },
+        "startupTimeoutMs": 10000
+      }
+    ]
   },
   "probes": [
     { "name": "health", "method": "GET", "path": "/health" }
@@ -153,6 +171,17 @@ traversal, shell interpreter commands, unsafe/reserved env names, invalid probes
 undefined secret references, or a referenced secret missing from the host environment. Plaintext
 secret values are never written to config snapshots, logs, reports or evidence; resolved values
 are injected only into the runtime service/probe request and redacted from captured output.
+
+Secrets may be referenced as `${secret:NAME}` in `runtime.env`, `runtime.dependencies[*].env`,
+`commands.env`, probe headers/paths/bodies; resolved values are injected only at execution and
+redacted from logs/evidence/reports. Dependency ports are addressable with
+`${dependency:NAME.port}` / `${dependency:NAME.url}` and are also exposed as
+`RELINK_DEPENDENCY_<NAME>_PORT`.
+
+Git submodules declared in `.gitmodules` are initialized inside each temporary worktree (host git,
+with a recorded `setupDiagnostics` entry). Multi-module Maven dependencies are diffed from all POMs
+and properties in addition to `mvn dependency:tree`; if the tree command cannot resolve a candidate
+POM, Relink records a diagnostic and continues with manifest-level discovery instead of crashing.
 
 `execution.mode` defaults to `docker`. **Local execution requires an explicit opt-in** via
 `execution.mode: "local"` or `--executor local`; it runs project scripts on the host with an
@@ -255,8 +284,14 @@ Every check has one of `PASS`, `FAIL`, `UNKNOWN` or `UNVERIFIED`. Overall policy
   unknowns prevent a clean conclusion.
 - **`UNVERIFIED`** — required verification coverage was missing or could not be executed.
 
+Each result also carries structured classifications: `PRE_EXISTING_FAILURE`, `CANDIDATE_REGRESSION`,
+`ENVIRONMENT_FAILURE`, `TOOL_FAILURE`, `TEST_INSTABILITY`, `SECURITY_UNRESOLVED` and `UNVERIFIED`.
 A passing build or test suite without runtime probes is **not** a verified behavior pass.
 Pre-existing baseline failures are recorded separately and never blamed on the candidate.
+
+See `docs/RELINK_PIPELINE_FAILURE_ANALYSIS.md` for the 16-PR benchmark failure analysis and the
+fixes made to dependency discovery, submodule/environment preparation, lifecycle stages, runtime
+probes and failure classification.
 
 ## Evidence outputs
 

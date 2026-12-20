@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "verify": "bun run src/cli.ts",
-    "test": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/services.test.ts test/docker.test.ts test/integration.test.ts",
+    "test": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/pipeline.test.ts test/services.test.ts test/docker.test.ts test/integration.test.ts",
     "fixtures:setup": "bash scripts/setup-fixtures.sh",
     "benchmark:setup": "bash scripts/benchmark-setup.sh",
     "benchmark": "bun run scripts/benchmark-v2.ts",
