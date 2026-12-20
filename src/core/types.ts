@@ -29,6 +29,59 @@ export type Capability =
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
 
+export type FailureCategory =
+  | "PRE_EXISTING_FAILURE"
+  | "CANDIDATE_REGRESSION"
+  | "ENVIRONMENT_FAILURE"
+  | "TOOL_FAILURE"
+  | "TEST_INSTABILITY"
+  | "SECURITY_UNRESOLVED"
+  | "UNVERIFIED";
+
+export interface FailureClassification {
+  category: FailureCategory;
+  check: string;
+  ref?: RefName;
+  message: string;
+  commandId?: string | null;
+}
+
+export interface SetupDiagnostic {
+  code: string;
+  stage: "plan" | "git" | "environment" | "install" | "setup" | "build" | "test" | "runtime" | "cleanup";
+  severity: "info" | "warning" | "error";
+  message: string;
+  ref?: RefName;
+  commandId?: string | null;
+  details?: Record<string, unknown>;
+}
+
+export interface LifecycleStage {
+  name: "prepare" | "start" | "readiness" | "probes" | "stop" | "cleanup";
+  status: "PASS" | "FAIL" | "SKIPPED" | "UNKNOWN";
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  message?: string;
+  commandId?: string | null;
+}
+
+export interface ReadinessConfig {
+  type: "http" | "tcp";
+  path?: string;
+  expectedStatus?: number;
+}
+
+export interface RuntimeDependencyConfig {
+  name: string;
+  command: string[];
+  env?: Record<string, string>;
+  port?: number;
+  portEnv?: string;
+  readiness?: ReadinessConfig;
+  startupTimeoutMs?: number;
+}
+
 export interface ProbeSpec {
   name: string;
   method: HttpMethod;
@@ -110,6 +163,16 @@ export interface ProbeExecution {
   durationMs: number;
   error?: string;
   commandId?: string | null;
+  request?: {
+    method: HttpMethod;
+    path: string;
+    headers?: Record<string, string>;
+    bodyBytes?: number;
+  };
+  expectedStatus?: number;
+  assertions?: string[];
+  failureReason?: string;
+  timedOut?: boolean;
 }
 
 export interface RuntimeRefResult {
@@ -121,6 +184,14 @@ export interface RuntimeRefResult {
   serviceCommandId?: string | null;
   error?: string;
   limitation?: string;
+  stages?: LifecycleStage[];
+  dependencies?: Array<{
+    name: string;
+    port: number;
+    started: boolean;
+    commandId?: string | null;
+    error?: string;
+  }>;
 }
 
 export interface RefRun {
@@ -132,6 +203,7 @@ export interface RefRun {
   build: CheckOutcome;
   tests: TestOutcome;
   runtime?: RuntimeRefResult;
+  setupDiagnostics?: SetupDiagnostic[];
   commands: CommandRecord[];
   limitations: string[];
   /** Adapter-specific structured details (e.g. Java reachability/coverage). */
@@ -187,6 +259,7 @@ export interface PolicyDecisionRecord {
   coverage: CheckCoverage;
   regressions: Regression[];
   preExistingFailures: string[];
+  classifications?: FailureClassification[];
 }
 
 export interface StateTransition {
@@ -306,6 +379,8 @@ export interface RunEvidence {
   ecosystem: EcosystemId;
   serviceName?: string;
   stateHistory: StateTransition[];
+  plan?: VerificationPlan;
+  diagnostics?: SetupDiagnostic[];
   repository: {
     root: string;
     projectSubpath: string;
@@ -358,6 +433,7 @@ export interface CommandConfig {
   install?: string[];
   build?: string[];
   test?: string[];
+  env?: Record<string, string>;
 }
 
 export interface VerificationConfig {
@@ -373,9 +449,46 @@ export interface RuntimeConfigSnapshot {
   port?: number;
   portEnv: string;
   readyPath: string;
+  readiness?: ReadinessConfig;
   startupTimeoutMs: number;
   probeTimeoutMs: number;
   env: Record<string, string>;
+  dependencies?: RuntimeDependencyConfig[];
+}
+
+export interface VerificationPlan {
+  schemaVersion: "relink.plan.v1";
+  generatedAt: string;
+  repo: string;
+  project: string;
+  ecosystem: EcosystemId;
+  baseRef: string;
+  candidateRef: string;
+  projects: Array<{ path: string; manifest?: string; ecosystem?: EcosystemId; name?: string | null }>;
+  dependencyFiles: string[];
+  dependencies: Array<{ name: string; version: string; source: string }>;
+  commands: {
+    setup?: string[];
+    install?: string[];
+    build?: string[];
+    test?: string[];
+    resolvedBuild: string;
+    resolvedTest: string;
+  };
+  services: {
+    runtimeCommand?: string[];
+    runtimeCommandSource: string;
+    runtimeDependencies: RuntimeDependencyConfig[];
+    port?: number;
+    portEnv: string;
+    readiness: ReadinessConfig;
+    startupRequirements: string[];
+  };
+  healthChecks: ReadinessConfig[];
+  availableProbes: Array<{ name: string; method: string; path: string; source: string }>;
+  missingConfiguration: string[];
+  expectedCoverage: string[];
+  blockers: string[];
 }
 
 export interface JavaConfigSnapshot {

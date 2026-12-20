@@ -20,7 +20,9 @@ import type {
   OutputsConfigSnapshot,
   ProbeSpec,
   PythonConfigSnapshot,
+  ReadinessConfig,
   RuntimeConfigSnapshot,
+  RuntimeDependencyConfig,
   SecretReference,
   VerificationConfig,
 } from "./types.js";
@@ -280,6 +282,84 @@ function validateProbes(value: unknown, field: string): ProbeSpec[] {
   return probes;
 }
 
+function validateReadiness(value: unknown, field: string): ReadinessConfig {
+  const obj = expectObject(value, field);
+  rejectUnknownKeys(obj, ["type", "path", "expectedStatus"], field);
+  const typeRaw = obj.type === undefined ? "http" : expectString(obj.type, `${field}.type`);
+  if (typeRaw !== "http" && typeRaw !== "tcp") fail(`${field}.type must be http or tcp`);
+  const readiness: ReadinessConfig = { type: typeRaw };
+  if (obj.path !== undefined) {
+    const readinessPath = expectString(obj.path, `${field}.path`);
+    if (!readinessPath.startsWith("/") || /\s/.test(readinessPath)) {
+      fail(`${field}.path must be an absolute URL path without whitespace`);
+    }
+    readiness.path = readinessPath;
+  }
+  if (obj.expectedStatus !== undefined) {
+    if (
+      typeof obj.expectedStatus !== "number" ||
+      !Number.isInteger(obj.expectedStatus) ||
+      obj.expectedStatus < 100 ||
+      obj.expectedStatus > 599
+    ) {
+      fail(`${field}.expectedStatus must be an HTTP status integer`);
+    }
+    readiness.expectedStatus = obj.expectedStatus;
+  }
+  return readiness;
+}
+
+function validateRuntimeDependencies(value: unknown, field: string): RuntimeDependencyConfig[] {
+  if (!Array.isArray(value)) fail(`${field} must be an array`);
+  if (value.length > 10) fail(`${field} supports at most 10 dependency services`);
+  const deps: RuntimeDependencyConfig[] = [];
+  const names = new Set<string>();
+  for (const [index, raw] of value.entries()) {
+    const item = expectObject(raw, `${field}[${index}]`);
+    rejectUnknownKeys(
+      item,
+      ["name", "command", "env", "port", "portEnv", "readiness", "startupTimeoutMs"],
+      `${field}[${index}]`
+    );
+    const name = expectString(item.name, `${field}[${index}].name`);
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) fail(`${field}[${index}].name contains unsupported characters`);
+    if (names.has(name)) fail(`duplicate runtime dependency name: ${name}`);
+    names.add(name);
+    if (item.command === undefined) fail(`${field}[${index}].command is required`);
+    const command = validateCommand(item.command, `${field}[${index}].command`);
+    const dep: RuntimeDependencyConfig = { name, command };
+    if (item.env !== undefined) dep.env = validateEnv(item.env, `${field}[${index}].env`);
+    if (item.port !== undefined) {
+      if (typeof item.port !== "number" || !Number.isInteger(item.port) || item.port < 1 || item.port > 65535) {
+        fail(`${field}[${index}].port must be an integer between 1 and 65535`);
+      }
+      dep.port = item.port;
+    }
+    if (item.portEnv !== undefined) {
+      const key = expectString(item.portEnv, `${field}[${index}].portEnv`);
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || isForbiddenEnvKey(key) || RESERVED_ENV_KEYS.has(key)) {
+        fail(`${field}[${index}].portEnv must be a safe environment variable name`);
+      }
+      dep.portEnv = key;
+    }
+    if (item.readiness !== undefined) {
+      dep.readiness = validateReadiness(item.readiness, `${field}[${index}].readiness`);
+    }
+    if (item.startupTimeoutMs !== undefined) {
+      if (
+        typeof item.startupTimeoutMs !== "number" ||
+        item.startupTimeoutMs < 100 ||
+        item.startupTimeoutMs > 600_000
+      ) {
+        fail(`${field}[${index}].startupTimeoutMs must be between 100 and 600000`);
+      }
+      dep.startupTimeoutMs = item.startupTimeoutMs;
+    }
+    deps.push(dep);
+  }
+  return deps;
+}
+
 function validateRefSyntax(value: unknown, field: string): string {
   const ref = expectString(value, field);
   if (ref.startsWith("-")) fail(`${field} must not start with '-'`);
@@ -403,12 +483,15 @@ function parseRawConfigValue(parsed: unknown): RawConfig {
   if (obj.remediated !== undefined) raw.remediated = validateRefSyntax(obj.remediated, "remediated");
   if (obj.commands !== undefined) {
     const commands = expectObject(obj.commands, "commands");
-    rejectUnknownKeys(commands, ["setup", "install", "build", "test"], "commands");
+    rejectUnknownKeys(commands, ["setup", "install", "build", "test", "env"], "commands");
     raw.commands = {};
     for (const key of ["setup", "install", "build", "test"] as const) {
       if (commands[key] !== undefined) {
         raw.commands[key] = validateCommand(commands[key], `commands.${key}`, true);
       }
+    }
+    if (commands.env !== undefined) {
+      raw.commands.env = validateEnv(commands.env, "commands.env");
     }
   }
   if (obj.runtime !== undefined) raw.runtime = expectObject(obj.runtime, "runtime");
@@ -434,18 +517,22 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   port?: number;
   portEnv: string;
   readyPath: string;
+  readiness?: ReadinessConfig;
   startupTimeoutMs: number;
   probeTimeoutMs: number;
   env: Record<string, string>;
+  dependencies?: RuntimeDependencyConfig[];
 } {
   const runtime: {
     command?: string[];
     port?: number;
     portEnv: string;
     readyPath: string;
+    readiness?: ReadinessConfig;
     startupTimeoutMs: number;
     probeTimeoutMs: number;
     env: Record<string, string>;
+    dependencies?: RuntimeDependencyConfig[];
   } = {
     portEnv: "PORT",
     readyPath: "/",
@@ -456,7 +543,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   if (!raw) return runtime;
   rejectUnknownKeys(
     raw,
-    ["command", "port", "portEnv", "readyPath", "startupTimeoutMs", "probeTimeoutMs", "env"],
+    ["command", "port", "portEnv", "readyPath", "readiness", "startupTimeoutMs", "probeTimeoutMs", "env", "dependencies"],
     "runtime"
   );
   if (raw.command !== undefined) runtime.command = validateCommand(raw.command, "runtime.command");
@@ -489,6 +576,12 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
       fail("runtime.probeTimeoutMs must be between 100 and 600000");
     }
     runtime.probeTimeoutMs = raw.probeTimeoutMs;
+  }
+  if (raw.readiness !== undefined) {
+    runtime.readiness = validateReadiness(raw.readiness, "runtime.readiness");
+  }
+  if (raw.dependencies !== undefined) {
+    runtime.dependencies = validateRuntimeDependencies(raw.dependencies, "runtime.dependencies");
   }
   if (raw.env !== undefined) runtime.env = validateEnv(raw.env, "runtime.env");
   return runtime;
@@ -762,6 +855,7 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
     for (const key of ["setup", "install", "build", "test"] as const) {
       if (raw.commands[key] !== undefined) commands[key] = raw.commands[key];
     }
+    if (raw.commands.env !== undefined) commands.env = raw.commands.env;
   }
   if (!commands.test) {
     // Adapter default is chosen deliberately at execution time and recorded as a limitation.
@@ -775,7 +869,16 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
   const probes = raw.probes ? [...raw.probes] : [];
   const secrets = raw.secrets ?? {};
   const execution = parseRawExecution(raw.execution, ecosystem, cli);
-  for (const name of referencedSecretNames({ runtimeEnv: runtime.env, probes })) {
+  const runtimeSecretEnv: Record<string, string> = { ...runtime.env };
+  for (const [key, value] of Object.entries(commands.env ?? {})) {
+    runtimeSecretEnv[`commands.env.${key}`] = value;
+  }
+  for (const dep of runtime.dependencies ?? []) {
+    for (const [key, value] of Object.entries(dep.env ?? {})) {
+      runtimeSecretEnv[`dependency.${dep.name}.${key}`] = value;
+    }
+  }
+  for (const name of referencedSecretNames({ runtimeEnv: runtimeSecretEnv, probes })) {
     if (!(name in secrets)) {
       fail(`configuration references undefined secret ${name}; define it under secrets`);
     }

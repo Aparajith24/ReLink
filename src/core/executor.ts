@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { CommandRecord, DockerNetworkMode, RefName } from "./types.js";
+import type { CommandRecord, DockerNetworkMode, RefName, SetupDiagnostic } from "./types.js";
 import { ArtifactStore, sha256 } from "./artifacts.js";
 import { Redactor } from "./redaction.js";
 
@@ -159,6 +159,20 @@ export interface HttpProbeResponse {
   error?: string;
 }
 
+export interface ServiceStackDependency {
+  name: string;
+  command: string[];
+  env?: Record<string, string>;
+  port: number;
+  portEnv: string;
+  readiness: { type: "http" | "tcp"; path?: string; expectedStatus?: number };
+  startupTimeoutMs: number;
+}
+
+export interface ServiceStackOptions extends RunOptions {
+  dependencies: ServiceStackDependency[];
+}
+
 export interface ExecutionEnvironment {
   readonly mode: "local" | "docker";
   readonly image?: string;
@@ -166,11 +180,19 @@ export interface ExecutionEnvironment {
   readonly sandbox: "none" | "docker";
   readonly sandboxNote: string;
   readonly cacheRoot?: string;
+  preflight?(): Promise<SetupDiagnostic[]>;
   registerWorkspace(dir: string): void;
   run(command: string, args: string[], options: RunOptions): Promise<CommandRun>;
   /** Synchronous low-level execution used by legacy analysis bridges (Docker mode). */
   runSync?(command: string, args: string[], options: RunOptions): ExecResult;
   startService(command: string, args: string[], options: RunOptions): RunningService;
+  startServiceStack?(
+    command: string,
+    args: string[],
+    options: RunOptions,
+    dependencies: ServiceStackDependency[]
+  ): RunningService;
+  checkTcp?(port: number, service: RunningService, timeoutMs: number): Promise<{ reachable: boolean; error?: string }>;
   httpRequest(options: HttpProbeOptions): Promise<HttpProbeResponse>;
   collectToolVersions(tools: readonly string[]): Promise<Record<string, string>>;
   getCommands(): CommandRecord[];
@@ -304,6 +326,15 @@ export class LocalExecutionEnvironment implements ExecutionEnvironment {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxBufferBytes = options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
     this.redactor = new Redactor(options.secretValues ?? []);
+  }
+
+  async preflight(): Promise<SetupDiagnostic[]> {
+    return [{
+      code: "ENVIRONMENT_LOCAL_EXECUTION",
+      stage: "environment",
+      severity: "info",
+      message: "local executor selected explicitly; commands run on the host without container isolation",
+    }];
   }
 
   registerWorkspace(_dir: string): void {
@@ -655,6 +686,27 @@ export class LocalExecutionEnvironment implements ExecutionEnvironment {
     };
   }
 
+  async checkTcp(port: number, _service: RunningService, timeoutMs: number): Promise<{ reachable: boolean; error?: string }> {
+    const net = await import("node:net");
+    return new Promise((resolve) => {
+      const socket = net.createConnection({ host: "127.0.0.1", port });
+      const timer = setTimeout(() => {
+        socket.destroy();
+        resolve({ reachable: false, error: `TCP 127.0.0.1:${port} not reachable within ${timeoutMs}ms` });
+      }, Math.max(50, timeoutMs));
+      socket.once("connect", () => {
+        clearTimeout(timer);
+        socket.end();
+        resolve({ reachable: true });
+      });
+      socket.once("error", (err) => {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve({ reachable: false, error: err.message });
+      });
+    });
+  }
+
   async collectToolVersions(tools: readonly string[]): Promise<Record<string, string>> {
     const versions: Record<string, string> = {};
     const specs: Record<string, { command: string; args: string[] }> = {
@@ -797,7 +849,55 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       }
       this.ownsCacheRoot = true;
     }
+    for (const dir of [".m2", ".gradle", ".npm", ".cache", ".config"]) {
+      try {
+        fs.mkdirSync(path.join(this.cacheRoot, dir), { recursive: true, mode: 0o777 });
+      } catch {
+        // Best effort; container writes may still succeed with mount permissions.
+      }
+    }
     this.sandboxNote = `Docker executor: disposable containers (${this.image}), image pulled locally, workspace-only bind mount, user namespace, --cap-drop ALL, no-new-privileges, network=${this.network}, cpu=${this.cpus}, memory=${this.memoryMb}MB, pids=${this.pidsLimit}, read-only-rootfs=${this.readOnlyRootfs}, tmpfs=${this.tmpfsSizeMb}MB /tmp. Docker daemon isolation is still a host-managed boundary; no privileged containers or host mounts other than the registered worktree/cache.`;
+  }
+
+  async preflight(): Promise<SetupDiagnostic[]> {
+    const diagnostics: SetupDiagnostic[] = [];
+    const info = spawnSync(this.dockerPath, ["info"], {
+      env: buildDockerClientEnv(),
+      encoding: "utf8",
+      timeout: 15_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (info.status !== 0) {
+      diagnostics.push({
+        code: "DOCKER_DAEMON_UNAVAILABLE",
+        stage: "environment",
+        severity: "error",
+        message: `Docker daemon is not reachable: ${(info.stderr || info.error?.message || "docker info failed").trim().slice(0, 300)}`,
+      });
+      return diagnostics;
+    }
+    const image = spawnSync(this.dockerPath, ["image", "inspect", this.image], {
+      env: buildDockerClientEnv(),
+      encoding: "utf8",
+      timeout: 15_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (image.status !== 0) {
+      diagnostics.push({
+        code: "DOCKER_IMAGE_MISSING",
+        stage: "environment",
+        severity: "error",
+        message: `Docker sandbox image ${this.image} is not available locally; build it with bun run docker:build`,
+      });
+    } else {
+      diagnostics.push({
+        code: "DOCKER_PREFLIGHT_OK",
+        stage: "environment",
+        severity: "info",
+        message: `Docker daemon reachable and sandbox image ${this.image} available`,
+      });
+    }
+    return diagnostics;
   }
 
   registerWorkspace(dir: string): void {
@@ -853,7 +953,7 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     if (this.readOnlyRootfs) args.push("--read-only");
     args.push(
       "--tmpfs",
-      `/tmp:rw,nosuid,nodev,size=${this.tmpfsSizeMb}m`,
+      `/tmp:rw,nosuid,nodev,exec,size=${this.tmpfsSizeMb}m`,
       "--env",
       `HOME=${this.cacheRoot}`,
       "--env",
@@ -865,13 +965,21 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       "--env",
       "NO_COLOR=1",
       "--env",
-      `MAVEN_OPTS=-Dmaven.repo.local=${this.cacheRoot}/.m2/repository`,
+      `MAVEN_OPTS=-Duser.home=${this.cacheRoot} -Dmaven.repo.local=${this.cacheRoot}/.m2/repository -Djansi.tmpdir=/tmp -Djava.io.tmpdir=/tmp`,
+      "--env",
+      `MAVEN_USER_HOME=${this.cacheRoot}`,
+      "--env",
+      `MAVEN_CONFIG=${this.cacheRoot}/.m2`,
       "--env",
       `GRADLE_USER_HOME=${this.cacheRoot}/.gradle`,
       "--env",
       `NPM_CONFIG_CACHE=${this.cacheRoot}/.npm`,
       "--env",
-      `PIP_CACHE_DIR=${this.cacheRoot}/.cache/pip`
+      `PIP_CACHE_DIR=${this.cacheRoot}/.cache/pip`,
+      "--env",
+      `XDG_CACHE_HOME=${this.cacheRoot}/.cache`,
+      "--env",
+      `XDG_CONFIG_HOME=${this.cacheRoot}/.config`
     );
     for (const [key, value] of Object.entries(env ?? {})) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(`invalid environment variable: ${key}`);
@@ -916,14 +1024,16 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     const name = this.nextContainerName(options.label);
     const env = options.env ?? {};
     const dockerArgs = this.baseDockerRunArgs(name, workspace, cwd, env);
-    const finalArgs =
-      command === "mvn" || command.endsWith("/mvn") || command === "./mvnw"
-        ? [
-            `-Duser.home=${this.cacheRoot}`,
-            `-Dmaven.repo.local=${this.cacheRoot}/.m2/repository`,
-            ...args,
-          ]
-        : args;
+    const isMaven = command === "mvn" || command.endsWith("/mvn") || command === "./mvnw" || command.endsWith("/mvnw");
+    const finalArgs = isMaven
+      ? [
+          `-Duser.home=${this.cacheRoot}`,
+          `-Dmaven.repo.local=${this.cacheRoot}/.m2/repository`,
+          "-Djansi.tmpdir=/tmp",
+          "-Djava.io.tmpdir=/tmp",
+          ...args,
+        ]
+      : args;
     dockerArgs.push(this.image, command, ...finalArgs);
     return { dockerArgs, cwd, workspace, name, env };
   }
@@ -1294,6 +1404,260 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
         return record;
       },
     };
+  }
+
+  private shellQuote(value: string): string {
+    return `'${value.replace(/'/g, `'\\''`)}'`;
+  }
+
+  private dockerStackScript(
+    command: string,
+    args: string[],
+    dependencies: ServiceStackDependency[]
+  ): string {
+    const lines: string[] = ["set -u"];
+    for (const dep of dependencies) {
+      if (dep.command.length === 0) throw new Error(`empty dependency command for ${dep.name}`);
+      const envParts = Object.entries(dep.env ?? {}).map(
+        ([key, value]) => `${key}=${this.shellQuote(value)}`
+      );
+      const cmd = [dep.command[0], ...dep.command.slice(1)].map((part) => this.shellQuote(part)).join(" ");
+      lines.push(`( ${envParts.length > 0 ? envParts.join(" ") + " " : ""}${cmd} ) &`);
+      const maxTries = Math.max(1, Math.ceil(dep.startupTimeoutMs / 200));
+      if (dep.readiness.type === "http") {
+        const url = `http://127.0.0.1:${dep.port}${dep.readiness.path ?? "/"}`;
+        const expected = dep.readiness.expectedStatus;
+        lines.push(
+          `i=0; while :; do code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 1 ${this.shellQuote(url)} 2>/dev/null || true); ` +
+            (expected !== undefined
+              ? `if [ "$code" = ${this.shellQuote(String(expected))} ]; then break; fi; `
+              : `if [ "$code" != "000" ] && [ -n "$code" ]; then break; fi; `) +
+            `i=$((i+1)); if [ "$i" -ge ${maxTries} ]; then echo ${this.shellQuote(`dependency ${dep.name} did not become ready`)} >&2; exit 1; fi; sleep 0.2; done`
+        );
+      } else {
+        lines.push(
+          `i=0; while ! nc -z -w 1 127.0.0.1 ${dep.port} >/dev/null 2>&1; do i=$((i+1)); if [ "$i" -ge ${maxTries} ]; then echo ${this.shellQuote(`dependency ${dep.name} did not open TCP port ${dep.port}`)} >&2; exit 1; fi; sleep 0.2; done`
+        );
+      }
+    }
+    lines.push(
+      `exec ${[command, ...args].map((part) => this.shellQuote(part)).join(" ")}`
+    );
+    return lines.join("\n");
+  }
+
+  startServiceStack(
+    command: string,
+    args: string[],
+    options: RunOptions,
+    dependencies: ServiceStackDependency[]
+  ): RunningService {
+    validateCommandArgv(command, args);
+    const cwd = path.resolve(options.cwd);
+    const workspace = this.resolveWorkspace(cwd);
+    const name = this.nextContainerName(options.label);
+    const env = options.env ?? {};
+    const script = this.dockerStackScript(command, args, dependencies);
+    const dockerArgs = this.baseDockerRunArgs(name, workspace, cwd, env);
+    dockerArgs.push(this.image, "sh", "-c", script);
+    const startedAt = new Date().toISOString();
+    const startedMs = Date.now();
+    const id = this.nextId(options.label);
+    const containerName = name;
+    let stdout = "";
+    let stderr = "";
+    let exited = false;
+    let exitCode: number | null = null;
+    let signal: NodeJS.Signals | null = null;
+    let spawnError: string | undefined;
+    let child: ChildProcess;
+    try {
+      child = spawn(this.dockerPath, dockerArgs, {
+        env: buildDockerClientEnv(),
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const log = writeCommandLog(
+        this.artifactStore,
+        id,
+        options.label,
+        [`executor: docker`, `image: ${this.image}`, `command: ${formatCommand(command, args)}`, `error: ${this.redactor.redact(message)}`],
+        "",
+        ""
+      );
+      const record = makeRecord({
+        id,
+        label: options.label,
+        ref: options.ref,
+        commitSha: options.commitSha,
+        command,
+        args,
+        cwd,
+        startedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Date.now() - startedMs,
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        stdout: "",
+        stderr: "",
+        error: this.redactor.redact(message),
+        logArtifact: log.path,
+        logSha256: log.sha256,
+      });
+      this.commands.push(record);
+      return {
+        pid: undefined,
+        containerName,
+        hasExited: true,
+        exitCode: null,
+        signal: null,
+        stdout: () => "",
+        stderr: () => "",
+        stop: async () => record,
+        recordId: id,
+      };
+    }
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => {
+      spawnError = err.message;
+      exited = true;
+    });
+    child.on("close", (code, sig) => {
+      exitCode = code;
+      signal = sig;
+      exited = true;
+    });
+    const stopContainer = () => {
+      try {
+        spawnSync(this.dockerPath, ["rm", "-f", containerName], {
+          env: buildDockerClientEnv(),
+          stdio: "ignore",
+          timeout: 10_000,
+        });
+      } catch {
+        // best effort
+      }
+    };
+    return {
+      pid: child.pid,
+      containerName,
+      get hasExited() {
+        return exited;
+      },
+      get exitCode() {
+        return exitCode;
+      },
+      get signal() {
+        return signal;
+      },
+      stdout: () => this.redactor.redact(stdout),
+      stderr: () => this.redactor.redact(stderr),
+      recordId: id,
+      stop: async () => {
+        if (!exited) {
+          stopContainer();
+          await new Promise<void>((resolve) => {
+            if (exited) return resolve();
+            const timer = setTimeout(() => {
+              exited = true;
+              resolve();
+            }, 3000);
+            child.once("close", () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
+        } else {
+          stopContainer();
+        }
+        const redactedStdout = this.redactor.redact(stdout);
+        const redactedStderr = this.redactor.redact(stderr);
+        const redactedError = spawnError ?? (exited ? undefined : "service did not exit");
+        const log = writeCommandLog(
+          this.artifactStore,
+          id,
+          options.label,
+          [
+            `executor: docker`,
+            `image: ${this.image}`,
+            `network: ${this.network}`,
+            `container: ${containerName}`,
+            `command-stack: ${formatCommand(command, args)}`,
+            `cwd: ${cwd}`,
+            `startedAt: ${startedAt}`,
+            `endedAt: ${new Date().toISOString()}`,
+            `exitCode: ${exitCode}`,
+            `signal: ${signal}`,
+            `envKeys: ${Object.keys(env).sort().join(",")}`,
+            redactedError ? `error: ${this.redactor.redact(redactedError)}` : "",
+          ],
+          redactedStdout,
+          redactedStderr
+        );
+        const record = makeRecord({
+          id,
+          label: options.label,
+          ref: options.ref,
+          commitSha: options.commitSha,
+          command,
+          args,
+          cwd,
+          startedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - startedMs,
+          exitCode,
+          signal,
+          timedOut: false,
+          stdout: redactedStdout,
+          stderr: redactedStderr,
+          error: redactedError ? this.redactor.redact(redactedError) : undefined,
+          logArtifact: log.path,
+          logSha256: log.sha256,
+        });
+        this.commands.push(record);
+        return record;
+      },
+    };
+  }
+
+  async checkTcp(
+    port: number,
+    service: RunningService,
+    timeoutMs: number
+  ): Promise<{ reachable: boolean; error?: string }> {
+    if (!service.containerName) return { reachable: false, error: "missing service container" };
+    const args = [
+      "exec",
+      service.containerName,
+      "nc",
+      "-z",
+      "-w",
+      String(Math.max(1, Math.ceil(timeoutMs / 1000))),
+      "127.0.0.1",
+      String(port),
+    ];
+    const result = spawnSync(this.dockerPath, args, {
+      env: buildDockerClientEnv(),
+      encoding: "utf8",
+      timeout: Math.max(2000, timeoutMs + 2000),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (result.error || result.status !== 0) {
+      return {
+        reachable: false,
+        error: (result.error?.message ?? result.stderr?.trim()) || `TCP 127.0.0.1:${port} not reachable`,
+      };
+    }
+    return { reachable: true };
   }
 
   async httpRequest(options: HttpProbeOptions): Promise<HttpProbeResponse> {
