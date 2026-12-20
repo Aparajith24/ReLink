@@ -496,6 +496,48 @@ export interface RemediationEvidence {
   verified: boolean;
 }
 
+export interface AIConfigDiagnostic {
+  code: string;
+  stage: string;
+  severity: string;
+  message: string;
+}
+
+export interface AIConfigAttemptAudit {
+  attempt: number;
+  stage: "initial" | "smoke-repair";
+  startedAt: string;
+  durationMs: number;
+  requestSha256: string;
+  responseSha256?: string;
+  httpStatus?: number;
+  model: string;
+  endpointHost: string;
+  outcome: "accepted" | "rejected" | "error";
+  validationErrors: string[];
+  rationale: string[];
+  confidence?: string;
+  acceptedFields?: string[];
+  responseId?: string;
+  usage?: { inputTokens?: number; outputTokens?: number };
+  error?: string;
+}
+
+export interface AIConfigPlanAudit {
+  schemaVersion: "relink.ai-plan.v1";
+  createdAt: string;
+  status: "ACCEPTED" | "REJECTED" | "ERROR";
+  model: string;
+  endpointHost: string;
+  maxAttempts: number;
+  attempts: AIConfigAttemptAudit[];
+  rationale: string[];
+  confidence?: string;
+  acceptedConfigSha256?: string;
+  error?: string;
+  limitations: string[];
+}
+
 export interface RunEvidence {
   schemaVersion: "relink.evidence.v1";
   runId: string;
@@ -550,6 +592,7 @@ export interface RunEvidence {
   artifacts: EvidenceArtifacts;
   behaviorGraph: BehaviourGraph;
   history?: HistoricalContext;
+  aiPlan?: AIConfigPlanAudit;
 }
 
 // ---------------------------------------------------------------------------

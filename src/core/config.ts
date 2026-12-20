@@ -66,6 +66,10 @@ export interface CliOptions {
   configOut?: string;
   ignoreDiscoveryBlockers?: boolean;
   smoke?: boolean;
+  aiConfig?: boolean;
+  aiEndpoint?: string;
+  aiModel?: string;
+  aiLog?: string;
   help?: boolean;
 }
 
@@ -87,6 +91,9 @@ const VALUE_FLAGS: Record<string, keyof CliOptions> = {
   "--network": "network",
   "--history-dir": "historyDir",
   "--config-out": "configOut",
+  "--ai-endpoint": "aiEndpoint",
+  "--ai-model": "aiModel",
+  "--ai-log": "aiLog",
 };
 
 const BOOLEAN_FLAGS: Record<string, keyof CliOptions> = {
@@ -99,6 +106,7 @@ const BOOLEAN_FLAGS: Record<string, keyof CliOptions> = {
   "--auto-config": "autoConfig",
   "--ignore-discovery-blockers": "ignoreDiscoveryBlockers",
   "--smoke": "smoke",
+  "--ai-config": "aiConfig",
   "--help": "help",
   "-h": "help",
 };
