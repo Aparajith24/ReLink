@@ -8,15 +8,17 @@ import type {
   NormalizedConfig,
   ProbeExecution,
   RefRun,
+  SetupDiagnostic,
   TestFailure,
   TestOutcome,
 } from "../core/types.js";
 import {
-  diffNodeDependencies,
+  diffNodeProjectDependencies,
   parseNodeTestOutput,
   readPackageJson,
 } from "../node-adapter.js";
 import { outcomeStatusFromExit } from "../core/policy.js";
+import { resolveSecretTemplates } from "../core/redaction.js";
 import { runRuntimeProbes } from "../core/runtime.js";
 import { deriveNodeProbes } from "./probes.js";
 
@@ -52,6 +54,24 @@ function detectManager(projectDir: string, configured?: PackageManager): Package
     return "bun";
   }
   return "npm";
+}
+
+function isWorkspaceRoot(dir: string): boolean {
+  if (fs.existsSync(path.join(dir, "pnpm-workspace.yaml"))) return true;
+  const pkg = readPackageJson(dir);
+  return Boolean(pkg && typeof pkg.workspaces === "object" && pkg.workspaces !== null);
+}
+
+function installWorkingDir(projectDir: string): string {
+  let current = projectDir;
+  for (let depth = 0; depth < 4; depth++) {
+    if (isWorkspaceRoot(current)) return current;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    if (!fs.existsSync(path.join(parent, "package.json")) && !fs.existsSync(path.join(parent, "pnpm-workspace.yaml"))) break;
+    current = parent;
+  }
+  return projectDir;
 }
 
 function installCommand(manager: PackageManager, projectDir: string): string[] {
@@ -153,9 +173,7 @@ export class NodeAdapter {
     candidateDir: string,
     _config: NormalizedConfig
   ): Promise<DependencyChange[]> {
-    const before = readPackageJson(baselineDir);
-    const after = readPackageJson(candidateDir);
-    return diffNodeDependencies(before, after).map((change) => ({
+    return diffNodeProjectDependencies(baselineDir, candidateDir).map((change) => ({
       ecosystem: "node" as const,
       name: change.name,
       from: change.from,
@@ -166,6 +184,15 @@ export class NodeAdapter {
 
   async verifyRef(ctx: AdapterContext): Promise<RefRun> {
     const { config, projectDir, env, refName, commitSha, gitRef } = ctx;
+    const secretValuesForCommands = ctx.secretValues ?? {};
+    const commandEnv = config.commands.env
+      ? Object.fromEntries(
+          Object.entries(config.commands.env).map(([key, value]) => [
+            key,
+            resolveSecretTemplates(value, secretValuesForCommands, `commands.env.${key}`),
+          ])
+        )
+      : undefined;
     const manifest = readPackageJson(projectDir) as PackageManifest | null;
     const manager = detectManager(projectDir, config.node.packageManager);
     const limitations: string[] = [
@@ -175,6 +202,17 @@ export class NodeAdapter {
       "Node runtime comparison checks configured/derived HTTP probes only; no browser/Playwright coverage",
     ];
     const checks: CheckOutcome[] = [];
+    const setupDiagnostics: SetupDiagnostic[] = [];
+    const workspaceRoot = installWorkingDir(projectDir);
+    if (workspaceRoot !== projectDir) {
+      setupDiagnostics.push({
+        code: "NODE_WORKSPACE_ROOT_DETECTED",
+        stage: "install",
+        severity: "info",
+        message: `workspace root detected; dependency installation runs at ${path.relative(projectDir, workspaceRoot) || "."}`,
+        ref: refName,
+      });
+    }
 
     let install: CheckOutcome | undefined;
     const configuredInstall = config.commands.install;
@@ -195,6 +233,7 @@ export class NodeAdapter {
           label: "node-install",
           ref: refName,
           commitSha,
+          ...(commandEnv ? { env: commandEnv } : {}),
           timeoutMs: config.timeoutMs,
         });
         install = {
@@ -210,24 +249,42 @@ export class NodeAdapter {
         checks.push(install);
       }
       if (install && !checks.includes(install)) checks.push(install);
-    } else if (packageHasDependencies(manifest) || fs.existsSync(path.join(projectDir, "package-lock.json"))) {
-      const command = installCommand(manager, projectDir);
+    } else if (
+      packageHasDependencies(manifest) ||
+      fs.existsSync(path.join(projectDir, "package-lock.json")) ||
+      fs.existsSync(path.join(workspaceRoot, "package-lock.json")) ||
+      fs.existsSync(path.join(workspaceRoot, "pnpm-lock.yaml")) ||
+      fs.existsSync(path.join(workspaceRoot, "yarn.lock"))
+    ) {
+      const installProject = workspaceRoot;
+      const workspaceManager = detectManager(installProject, config.node.packageManager);
+      const command = installCommand(workspaceManager, installProject);
       const run = await env.run(command[0], command.slice(1), {
-        cwd: projectDir,
+        cwd: installProject,
         label: "node-install",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       let effective = run;
       if (!effective.result.ok && command[0] === "npm" && command.slice(1).includes("ci")) {
         // No lockfile fallback is explicit in the evidence and only runs when npm ci fails.
-        effective = await env.run("npm", ["install", "--no-audit", "--no-fund"], {
-          cwd: projectDir,
+        effective = await env.run("npm", ["install", "--no-audit", "--no-fund", ...(workspaceRoot !== projectDir ? ["--workspaces"] : [])], {
+          cwd: installProject,
           label: "node-install-fallback",
           ref: refName,
           commitSha,
+          ...(commandEnv ? { env: commandEnv } : {}),
           timeoutMs: config.timeoutMs,
+        });
+        setupDiagnostics.push({
+          code: "NODE_INSTALL_FALLBACK",
+          stage: "install",
+          severity: "warning",
+          message: "npm ci failed; explicit npm install fallback was used",
+          ref: refName,
+          commandId: effective.record.id,
         });
       }
       install = {
@@ -241,6 +298,16 @@ export class NodeAdapter {
         reason: effective.result.ok ? undefined : effective.result.error ?? "install command failed",
       };
       checks.push(install);
+      if (!effective.result.ok) {
+        setupDiagnostics.push({
+          code: "NODE_INSTALL_FAILED",
+          stage: "install",
+          severity: "error",
+          message: `Node dependency installation failed${effective.result.error ? `: ${effective.result.error}` : ""}`,
+          ref: refName,
+          commandId: effective.record.id,
+        });
+      }
     } else {
       install = {
         id: "install",
@@ -260,6 +327,7 @@ export class NodeAdapter {
         label: "node-setup",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       setup = {
@@ -273,7 +341,17 @@ export class NodeAdapter {
         reason: run.result.ok ? undefined : run.result.error ?? "setup/fixture command failed",
       };
       checks.push(setup);
-      if (!run.result.ok) limitations.push("configured setup/fixture command failed on this ref");
+      if (!run.result.ok) {
+        limitations.push("configured setup/fixture command failed on this ref");
+        setupDiagnostics.push({
+          code: "NODE_SETUP_FAILED",
+          stage: "setup",
+          severity: "error",
+          message: run.result.error ?? "configured setup/fixture command failed",
+          ref: refName,
+          commandId: run.record.id,
+        });
+      }
     }
 
     // Build: explicit config, package build script, or node --check on the main entry.
@@ -295,6 +373,7 @@ export class NodeAdapter {
           label: "node-build",
           ref: refName,
           commitSha,
+          ...(commandEnv ? { env: commandEnv } : {}),
           timeoutMs: config.timeoutMs,
         });
         build = {
@@ -315,6 +394,7 @@ export class NodeAdapter {
         label: "node-build",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       build = {
@@ -333,6 +413,7 @@ export class NodeAdapter {
         label: "node-build",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       build = {
@@ -378,6 +459,7 @@ export class NodeAdapter {
           label: "node-test",
           ref: refName,
           commitSha,
+          ...(commandEnv ? { env: commandEnv } : {}),
           timeoutMs: config.timeoutMs,
         });
         const parsed = parseNodeTests(`${run.result.stdout}\n${run.result.stderr}`, run.result.ok);
@@ -408,6 +490,7 @@ export class NodeAdapter {
         label: "node-test",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       const parsed = parseNodeTests(`${run.result.stdout}\n${run.result.stderr}`, run.result.ok);
@@ -461,9 +544,35 @@ export class NodeAdapter {
       command: runtime.command,
       commandSource: runtime.source,
     });
-    if (runtimeResult.limitation) limitations.push(runtimeResult.limitation);
+    if (runtimeResult.limitation) {
+      limitations.push(runtimeResult.limitation);
+      setupDiagnostics.push({
+        code: runtimeResult.available ? "RUNTIME_PROBES_UNVERIFIED" : "RUNTIME_NOT_CONFIGURED",
+        stage: "runtime",
+        severity: "warning",
+        message: runtimeResult.limitation,
+        ref: refName,
+      });
+    }
     if (runtimeResult.started && runtimeResult.probes.length === 0) {
       limitations.push("service started but no probes were available");
+      setupDiagnostics.push({
+        code: "RUNTIME_NO_PROBES",
+        stage: "runtime",
+        severity: "warning",
+        message: "service started but no runtime probes were available",
+        ref: refName,
+      });
+    }
+    if (runtimeResult.available && !runtimeResult.started && runtimeResult.error) {
+      setupDiagnostics.push({
+        code: "RUNTIME_START_FAILED",
+        stage: "runtime",
+        severity: "error",
+        message: runtimeResult.error,
+        ref: refName,
+        commandId: runtimeResult.serviceCommandId,
+      });
     }
 
     return {
@@ -475,6 +584,7 @@ export class NodeAdapter {
       build,
       tests,
       runtime: runtimeResult,
+      setupDiagnostics,
       commands: env.getCommands().filter((command) => command.ref === refName),
       limitations,
       details: {
