@@ -9,6 +9,9 @@ import {
 import { createEphemeralDemoGitRepo } from "./core/demo.js";
 import { runVerification } from "./core/engine.js";
 import { GitValidationError } from "./core/git.js";
+import { buildVerificationPlan } from "./core/plan.js";
+import { buildAutoConfig, discoverRepository, DiscoveryError } from "./core/repo-discovery.js";
+import { formatSmokeReport, runSmokeVerification } from "./core/smoke.js";
 import type { RunMode } from "./core/types.js";
 
 function printUsage(): void {
@@ -42,12 +45,21 @@ Options:
   --fail-on-unverified      Exit 1 unless policy decision is VERIFIED
   --executor <mode>         docker (default) or local (explicit unsandboxed dev opt-in)
   --network <mode>          none (default) or registry (Docker bridge network opt-in)
+  --history-dir <path>      Directory of prior evidence JSON for historical context
+  --discover                Inspect a repository and print a deterministic discovery report/config JSON
+  --auto-config             Discover a deterministic config and verify with it (requires --base and --candidate)
+  --config-out <path>       With --discover, write the generated config JSON to this path
+  --ignore-discovery-blockers  With --auto-config, run even when discovery reported blockers
+  --smoke                   Cheap candidate-only install/build/start/readiness/one-probe check (requires --config or auto-discovery)
   --demo                    Explicit demo mode: ephemeral java-service fixture
   --help, -h                Show this message
 
 Examples:
   Java:   bun run src/cli.ts --repo . --project . --base origin/main --candidate HEAD --fail-on-regression
   Config: bun run src/cli.ts --config relink.config.json --fail-on-regression
+  Discover: cd <repo> && bun run /path/to/relink/src/cli.ts --discover --base origin/main --candidate HEAD
+  Auto:     bun run /path/to/relink/src/cli.ts --repo <repo> --auto-config --base origin/main --candidate HEAD
+  Smoke:    bun run /path/to/relink/src/cli.ts --repo <repo> --smoke --base origin/main --candidate HEAD
   Node:   bun run src/cli.ts --repo . --project web --base origin/main --candidate HEAD --fail-on-regression
   Python: bun run src/cli.ts --repo . --project api --base origin/main --candidate HEAD --fail-on-regression
   Demo:   bun run src/cli.ts --demo --out /tmp/relink-demo.md --fail-on-regression
@@ -77,28 +89,203 @@ function demoCli(cli: CliOptions): { cli: CliOptions; repo: string } {
   };
 }
 
+function discoveryEffectiveCli(cli: CliOptions): CliOptions {
+  return {
+    ...cli,
+    configPath: undefined,
+    repo: undefined,
+    project: undefined,
+    ecosystem: undefined,
+    base: undefined,
+    candidate: undefined,
+    remediated: undefined,
+    discover: undefined,
+    autoConfig: undefined,
+    configOut: undefined,
+    ignoreDiscoveryBlockers: undefined,
+  };
+}
+
+function writeConfigFile(filePath: string, config: Record<string, unknown>): string {
+  const resolved = path.resolve(process.cwd(), filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  return resolved;
+}
+
+function printDiscoveryBlockers(blockers: string[]): void {
+  for (const blocker of blockers) {
+    console.error(`Discovery blocker: ${blocker}`);
+  }
+}
+
+function runDiscovery(cli: CliOptions): void {
+  if (cli.configPath || cli.demo || cli.autoConfig) {
+    throw new ConfigError("--discover cannot be combined with --config, --demo or --auto-config");
+  }
+  if (cli.configOut && !cli.discover) {
+    throw new ConfigError("--config-out requires --discover");
+  }
+  const repo = path.resolve(process.cwd(), cli.repo ?? ".");
+  const configOut = cli.configOut ? path.resolve(process.cwd(), cli.configOut) : undefined;
+  const profile = discoverRepository({
+    repo,
+    ...(cli.project ? { project: cli.project } : {}),
+    ...(cli.ecosystem ? { ecosystem: cli.ecosystem } : {}),
+  });
+  const base = cli.base ?? "HEAD";
+  const candidate = cli.candidate ?? "HEAD";
+  const repoValue = configOut
+    ? path.relative(path.dirname(configOut), repo).replace(/\\/g, "/") || "."
+    : path.relative(process.cwd(), repo).replace(/\\/g, "/") || ".";
+  const discovered = buildAutoConfig(profile, {
+    base,
+    candidate,
+    ...(cli.remediated ? { remediated: cli.remediated } : {}),
+    repoValue,
+    ...(cli.executor ? { executor: cli.executor } : {}),
+    ...(cli.network ? { network: cli.network } : {}),
+  });
+  const warnings = [...discovered.warnings];
+  if (!cli.base || !cli.candidate) {
+    warnings.push(
+      "SAME_REF_DISCOVERY_CONFIG: --base/--candidate were not supplied; generated config uses HEAD/HEAD for environment discovery only; set real refs before upgrade verification"
+    );
+  }
+  const configDir = configOut ? path.dirname(configOut) : process.cwd();
+  let plan: ReturnType<typeof buildVerificationPlan> | undefined;
+  try {
+    const normalized = loadConfigs({
+      cli: discoveryEffectiveCli(cli),
+      cwd: process.cwd(),
+      configObject: discovered.config,
+      configDir,
+    })[0];
+    plan = buildVerificationPlan(normalized);
+  } catch (err) {
+    warnings.push(`CONFIG_VALIDATION_WARNING: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (configOut) writeConfigFile(configOut, discovered.config);
+  console.log(
+    JSON.stringify(
+      {
+        schemaVersion: "relink.discovery.v1",
+        profile,
+        config: discovered.config,
+        ...(configOut ? { configPath: configOut } : {}),
+        ...(plan ? { plan } : {}),
+        warnings,
+        blockers: discovered.blockers,
+      },
+      null,
+      2
+    )
+  );
+  printDiscoveryBlockers(discovered.blockers);
+}
+
 async function main(): Promise<void> {
   const cli = parseCliArgs(process.argv.slice(2));
   if (cli.help) {
     printUsage();
     return;
   }
+  if (cli.smoke && !cli.configPath && !cli.demo) {
+    cli.autoConfig = true;
+  }
+  if (cli.smoke && cli.demo) {
+    throw new ConfigError("--smoke cannot be combined with --demo");
+  }
 
   let demoRepo: string | undefined;
   let effectiveCli = cli;
   let mode: RunMode = "real";
   try {
+    if (cli.discover) {
+      runDiscovery(cli);
+      return;
+    }
+    if (cli.configOut) {
+      throw new ConfigError("--config-out requires --discover");
+    }
+    if (cli.autoConfig) {
+      if (cli.configPath || cli.demo) {
+        throw new ConfigError("--auto-config cannot be combined with --config or --demo");
+      }
+      if (!cli.base || !cli.candidate) {
+        throw new ConfigError("--auto-config requires --base and --candidate");
+      }
+    }
     if (cli.demo) {
       const demo = demoCli(cli);
       demoRepo = demo.repo;
       effectiveCli = demo.cli;
       mode = "demo";
     }
+    let configObject: Record<string, unknown> | undefined;
+    let configDir: string | undefined;
+    if (cli.autoConfig) {
+      const repo = path.resolve(process.cwd(), cli.repo ?? ".");
+      const profile = discoverRepository({
+        repo,
+        ...(cli.project ? { project: cli.project } : {}),
+        ...(cli.ecosystem ? { ecosystem: cli.ecosystem } : {}),
+      });
+      const discovered = buildAutoConfig(profile, {
+        base: cli.base!,
+        candidate: cli.candidate!,
+        ...(cli.remediated ? { remediated: cli.remediated } : {}),
+        repoValue: repo,
+        ...(cli.executor ? { executor: cli.executor } : {}),
+        ...(cli.network ? { network: cli.network } : {}),
+      });
+      printDiscoveryBlockers(discovered.blockers);
+      for (const warning of discovered.warnings) {
+        console.error(`Discovery warning: ${warning}`);
+      }
+      if (discovered.blockers.length > 0) {
+        if (!cli.ignoreDiscoveryBlockers) {
+          throw new ConfigError(
+            "auto-config found discovery blockers; resolve them or inspect `--discover` output. Pass --ignore-discovery-blockers to run anyway."
+          );
+        }
+        console.error(
+          "Discovery blockers ignored by explicit flag; the verification run remains strict and will not report VERIFIED without required runtime probes."
+        );
+      }
+      configObject = discovered.config;
+      configDir = repo;
+      effectiveCli = discoveryEffectiveCli(effectiveCli);
+    }
     const configs = loadConfigs({
       cli: effectiveCli,
       cwd: process.cwd(),
+      ...(configObject ? { configObject, configDir } : {}),
     });
     for (const config of configs) {
+      if (cli.smoke) {
+        const smoke = await runSmokeVerification({ config });
+        const report = formatSmokeReport(smoke);
+        if (cli.out) {
+          const outPath = path.resolve(process.cwd(), cli.out);
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, `${report}\n`, "utf8");
+          console.log(`Smoke report: ${outPath}`);
+        } else {
+          console.log(report);
+        }
+        if (cli.json) {
+          const jsonPath = path.resolve(process.cwd(), cli.json);
+          fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
+          fs.writeFileSync(jsonPath, `${JSON.stringify(smoke, null, 2)}\n`, "utf8");
+          console.log(`Smoke JSON:   ${jsonPath}`);
+        }
+        console.log(
+          `Smoke status: ${smoke.status} | ecosystem: ${smoke.ecosystem} | run: ${smoke.runId}`
+        );
+        if (smoke.status !== "PASS") process.exitCode = 1;
+        continue;
+      }
       const result = await runVerification({ config, mode });
       console.log(`\n${"=".repeat(92)}`);
       if (config.serviceName) console.log(`Service: ${config.serviceName}`);
@@ -128,7 +315,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  if (err instanceof ConfigError || err instanceof GitValidationError) {
+  if (err instanceof ConfigError || err instanceof GitValidationError || err instanceof DiscoveryError) {
     console.error(`ReLink error: ${err.message}`);
   } else {
     console.error(err instanceof Error ? err.stack ?? err.message : String(err));

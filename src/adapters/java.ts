@@ -5,6 +5,7 @@ import type {
   CheckOutcome,
   CommandRecord,
   DependencyChange,
+  HistoricalContext,
   HttpMethod,
   NormalizedConfig,
   ProbeExecution,
@@ -42,6 +43,7 @@ export interface JavaAdapterRunOptions {
   secretValues?: Record<string, string>;
   runId: string;
   mode: RunMode;
+  history?: HistoricalContext;
 }
 
 export interface JavaAdapterOutput {
@@ -440,6 +442,7 @@ export class JavaSpringAdapter {
               commitSha: input.commitSha,
               env,
               secretValues: options.secretValues,
+              ...(options.history ? { history: options.history } : {}),
             };
             return runRuntimeProbes(runtimeContext, {
               probes: mergeProbeSpecs(

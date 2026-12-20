@@ -20,6 +20,7 @@ import {
 } from "./git.js";
 import { RunStateMachine } from "./lifecycle.js";
 import { evaluatePolicy } from "./policy.js";
+import { loadHistoricalContext, enrichHistoricalContext } from "./history.js";
 import { buildVerificationPlan } from "./plan.js";
 import { buildSummaryJson, renderVerificationReport } from "./report.js";
 import type {
@@ -172,10 +173,11 @@ function buildConfigSnapshot(
     python: config.python,
     execution: config.execution,
     secrets: config.secrets,
+    ...(config.historyDir ? { historyDir: config.historyDir } : {}),
   };
 }
 
-function resolveSecretValues(
+export function resolveSecretValues(
   config: NormalizedConfig,
   hostEnv: NodeJS.ProcessEnv
 ): Record<string, string> {
@@ -187,7 +189,7 @@ function resolveSecretValues(
   return values;
 }
 
-function createExecutionEnvironment(
+export function createExecutionEnvironment(
   config: NormalizedConfig,
   artifactStore: ArtifactStore,
   secretValues: Record<string, string>
@@ -223,6 +225,12 @@ export async function runVerification(
   options: RunVerificationOptions
 ): Promise<VerificationResult> {
   const { config, mode } = options;
+  const historicalBase = config.historyDir
+    ? loadHistoricalContext(config.historyDir, {
+        repositoryRoot: config.repo,
+        projectSubpath: config.project,
+      })
+    : undefined;
   const runId = makeRunId();
   const stateMachine = new RunStateMachine();
   const artifactStore = new ArtifactStore(config.outputs.artifactsDir, runId);
@@ -319,6 +327,7 @@ export async function runVerification(
         secretValues,
         runId,
         mode,
+        ...(historicalBase ? { history: historicalBase } : {}),
       });
       baselineRun = output.baseline;
       candidateRun = output.candidate;
@@ -400,6 +409,7 @@ export async function runVerification(
         commitSha,
         env,
         secretValues,
+        ...(historicalBase ? { history: historicalBase } : {}),
       });
 
       baselineRun = await adapter.verifyRef(
@@ -478,6 +488,21 @@ export async function runVerification(
         ...run.tests,
         ref: run.refName,
       }));
+    const currentProbeSpecs = Array.from(
+      new Map(
+        allProbes.map((entry) => [
+          `${entry.probe.method} ${entry.probe.path}`,
+          entry.probe,
+        ])
+      ).values()
+    );
+    const historicalContext = historicalBase
+      ? enrichHistoricalContext(historicalBase, {
+          currentProbes: currentProbeSpecs,
+          currentDependencies: dependencyChanges,
+          currentRegressions: evaluation.regressions,
+        })
+      : undefined;
     const checks = collectEvidenceChecks(baselineRun, candidateRun, remediatedRun);
     const toolVersions = await env.collectToolVersions(toolListFor(config.ecosystem));
 
@@ -550,6 +575,7 @@ export async function runVerification(
         entities: [],
         relations: [],
       },
+      ...(historicalContext ? { history: historicalContext } : {}),
     };
     evidence.behaviorGraph = buildBehaviourGraph(
       evidence,

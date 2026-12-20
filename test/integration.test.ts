@@ -184,6 +184,179 @@ server.listen(port, "127.0.0.1");
     },
     60_000
   );
+
+  test(
+    "evaluates JSON assertions across repeated probes and normalizes dynamic fields",
+    async () => {
+      const root = tempDir("relink-node-semantic-");
+      const repo = path.join(root, "semantic-service");
+      const serverSource = (status: string) => `import http from "node:http";
+let count = 0;
+const server = http.createServer((req, res) => {
+  res.setHeader("content-type", "application/json");
+  if (req.url === "/health") {
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (req.url === "/api/account") {
+    count += 1;
+    res.end(JSON.stringify({
+      status: "${status}",
+      balance: 42,
+      requestId: "req-" + count + "-" + Date.now()
+    }));
+    return;
+  }
+  res.statusCode = 404;
+  res.end("{}");
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`;
+      initGitRepo(
+        repo,
+        {
+          "package.json": JSON.stringify({
+            name: "semantic-service",
+            version: "1.0.0",
+            type: "module",
+            scripts: { "start:prod": "node server.js" },
+          }),
+          "server.js": serverSource("ACTIVE"),
+          "test/smoke.test.mjs": `import test from "node:test";
+import assert from "node:assert/strict";
+test("arithmetic smoke", () => { assert.equal(1 + 1, 2); });
+`,
+        },
+        "baseline semantic service"
+      );
+      createBranch(repo, "upgrade");
+      commitFiles(
+        repo,
+        {
+          "package.json": JSON.stringify({
+            name: "semantic-service",
+            version: "2.0.0",
+            type: "module",
+            scripts: { "start:prod": "node server.js" },
+          }),
+          "server.js": serverSource("FROZEN"),
+        },
+        "candidate changes account status"
+      );
+      checkout(repo, "main");
+      const historyDir = path.join(root, "history");
+      fs.mkdirSync(historyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(historyDir, "prior.json"),
+        JSON.stringify({
+          schemaVersion: "relink.evidence.v1",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          repository: { root: repo, projectSubpath: "." },
+          policy: { decision: "REGRESSION" },
+          probes: [
+            {
+              probe: {
+                name: "account",
+                method: "GET",
+                path: "/api/account",
+                compareBody: false,
+                source: "config",
+              },
+              ref: "candidate",
+              status: "FAIL",
+            },
+          ],
+          dependencyChanges: [],
+          regressions: [
+            {
+              id: "probe:account:status",
+              kind: "runtime-probe",
+              name: "account",
+              probe: "account",
+              message: "prior account status regression",
+            },
+          ],
+          behaviorGraph: {
+            schemaVersion: "relink.behavior-graph.v1",
+            entities: [{ id: "prior-entity", type: "repository", attributes: {} }],
+            relations: [],
+          },
+        }),
+        "utf8"
+      );
+
+      const configPath = writeConfig(path.join(root, "relink.config.json"), {
+        version: 1,
+        historyDir: "history",
+        repo: "semantic-service",
+        project: ".",
+        ecosystem: "node",
+        execution: { mode: "local" },
+        base: "main",
+        candidate: "upgrade",
+        commands: {
+          install: [],
+          build: ["node", "--check", "server.js"],
+          test: ["node", "--test", "test/smoke.test.mjs"],
+        },
+        runtime: {
+          readyPath: "/health",
+          startupTimeoutMs: 5000,
+          probeTimeoutMs: 2000,
+        },
+        probes: [
+          {
+            name: "account",
+            method: "GET",
+            path: "/api/account",
+            repeat: 3,
+            compareBody: true,
+            normalize: { jsonPaths: ["$.requestId"] },
+            assertions: [
+              { type: "status", equals: 200 },
+              { type: "json-path", path: "$.status", equals: "ACTIVE" },
+              { type: "json-path", path: "$.balance", valueType: "number" },
+            ],
+          },
+        ],
+        verification: { requireRuntimeProbes: true },
+        outputs: {
+          report: "report.md",
+          summary: "summary.json",
+          evidence: "evidence.json",
+          artifactsDir: "artifacts",
+        },
+        timeoutMs: 60000,
+      });
+      const config = loadConfig({ cli: { configPath }, cwd: root });
+      const result = await runVerification({ config, mode: "real" });
+      expect(result.evidence.policy.decision).toBe("REGRESSION");
+      expect(result.evidence.regressions[0]?.kind).toBe("runtime-probe");
+      const baselineProbe = result.evidence.probes.find(
+        (probe) => probe.ref === "baseline" && probe.probe.name === "account"
+      );
+      const candidateProbe = result.evidence.probes.find(
+        (probe) => probe.ref === "candidate" && probe.probe.name === "account"
+      );
+      expect(baselineProbe?.status).toBe("PASS");
+      expect(baselineProbe?.samples).toHaveLength(3);
+      expect(baselineProbe?.latency?.samples).toBe(3);
+      expect(candidateProbe?.status).toBe("FAIL");
+      expect(candidateProbe?.failureReason).toContain("FROZEN");
+      expect(candidateProbe?.samples).toHaveLength(3);
+      expect(
+        candidateProbe?.assertionResults?.some(
+          (assertion) => assertion.path === "$.status" && !assertion.passed
+        )
+      ).toBe(true);
+      expect(result.reportMarkdown).toContain("Probe assertion details");
+      expect(result.reportMarkdown).toContain("$.status");
+      expect(result.evidence.history?.priorRuns).toBe(1);
+      expect(result.evidence.history?.recommendations.join(" ")).toContain("prior occurrence");
+      expect(result.reportMarkdown).toContain("Historical verification context");
+    },
+    60_000
+  );
 });
 
 describe("run lifecycle cleanup and failure artifacts", () => {
