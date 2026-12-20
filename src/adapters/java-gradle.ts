@@ -5,7 +5,6 @@ import type {
   Capability,
   CheckOutcome,
   DependencyChange,
-  NormalizedConfig,
   ProbeSpec,
   RefRun,
   SetupDiagnostic,
@@ -28,14 +27,6 @@ interface GradleDependency {
   group: string;
   artifact: string;
   version: string;
-}
-
-function readGradleFile(projectDir: string): string {
-  for (const name of ["build.gradle", "build.gradle.kts"]) {
-    const file = path.join(projectDir, name);
-    if (fs.existsSync(file)) return fs.readFileSync(file, "utf8");
-  }
-  return "";
 }
 
 function walkGradleFiles(root: string): string[] {
@@ -70,19 +61,6 @@ function parseGradleFileDependencies(file: string): Map<string, GradleDependency
   } catch {
     return deps;
   }
-  const regex =
-    /(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly)\s*\(?\s*["']([^"'$:]+):([^"'$:]+):([^"'$:]+)["']/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(content)) !== null) {
-    const dep = { group: match[1], artifact: match[2], version: match[3] };
-    deps.set(`${dep.group}:${dep.artifact}`, dep);
-  }
-  return deps;
-}
-
-function parseGradleDependencies(projectDir: string): Map<string, GradleDependency> {
-  const deps = new Map<string, GradleDependency>();
-  const content = readGradleFile(projectDir);
   const regex =
     /(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly)\s*\(?\s*["']([^"'$:]+):([^"'$:]+):([^"'$:]+)["']/g;
   let match: RegExpExecArray | null;

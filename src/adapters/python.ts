@@ -6,7 +6,6 @@ import type {
   CheckOutcome,
   DependencyChange,
   NormalizedConfig,
-  ProbeExecution,
   RefRun,
   SetupDiagnostic,
   TestFailure,
@@ -16,11 +15,7 @@ import { outcomeStatusFromExit } from "../core/policy.js";
 import { resolveSecretTemplates } from "../core/redaction.js";
 import { runRuntimeProbes } from "../core/runtime.js";
 import { derivePythonProbes } from "./probes.js";
-import {
-  collectPythonDependencies,
-  diffPythonDependencies,
-  discoverPythonDependencyFiles,
-} from "../python-dependencies.js";
+import { diffPythonDependencies } from "../python-dependencies.js";
 
 function hasPythonTestFiles(projectDir: string): boolean {
   const candidates = ["tests", "test"];

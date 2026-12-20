@@ -19,20 +19,35 @@ import org.apache.maven.project.MavenProject;
  * candidate ref regresses. The CLI is resolved from relink.command, or
  * "npx --yes relink-cli" by default. Node.js 18+ must be available.
  */
-@Mojo(name = "verify", defaultPhase = LifecyclePhase.VERIFY, threadSafe = true)
+@Mojo(name = "verify", defaultPhase = LifecyclePhase.VERIFY, threadSafe = true, aggregator = true)
 public class RelinkVerifyMojo extends AbstractMojo {
 
     @Parameter(defaultValue = "${project}", readonly = true, required = true)
     private MavenProject project;
 
-    @Parameter(property = "relink.base", required = true)
+    @Parameter(property = "relink.config")
+    private String configPath;
+
+    @Parameter(property = "relink.base")
     private String base;
 
-    @Parameter(property = "relink.candidate", defaultValue = "HEAD")
+    @Parameter(property = "relink.candidate")
     private String candidate;
 
-    @Parameter(property = "relink.project", defaultValue = ".")
+    @Parameter(property = "relink.project")
     private String projectPath;
+
+    @Parameter(property = "relink.ecosystem")
+    private String ecosystem;
+
+    @Parameter(property = "relink.executor")
+    private String executor;
+
+    @Parameter(property = "relink.network")
+    private String network;
+
+    @Parameter(property = "relink.evidence")
+    private String evidencePath;
 
     @Parameter(property = "relink.module")
     private String module;
@@ -46,8 +61,16 @@ public class RelinkVerifyMojo extends AbstractMojo {
     @Parameter(property = "relink.failOnRegression", defaultValue = "true")
     private boolean failOnRegression;
 
+    @Parameter(property = "relink.failOnUnverified", defaultValue = "false")
+    private boolean failOnUnverified;
+
     @Parameter(property = "relink.command", defaultValue = "npx --yes relink-cli")
     private String command;
+
+    private static String resolve(File basedir, String value) {
+        File file = new File(value);
+        return file.isAbsolute() ? file.getPath() : new File(basedir, value).getAbsolutePath();
+    }
 
     @Override
     public void execute() throws MojoExecutionException, MojoFailureException {
@@ -58,13 +81,43 @@ public class RelinkVerifyMojo extends AbstractMojo {
         }
 
         List<String> args = new ArrayList<>(Arrays.asList(command.trim().split("\\s+")));
-        args.addAll(Arrays.asList(
-                "--repo", basedir.getAbsolutePath(),
-                "--project", projectPath,
-                "--base", base,
-                "--candidate", candidate,
-                "--out", new File(target, "relink-report.md").getAbsolutePath(),
-                "--json", new File(target, "relink-summary.json").getAbsolutePath()));
+        args.add("--repo");
+        args.add(basedir.getAbsolutePath());
+        if (configPath != null && !configPath.isBlank()) {
+            args.add("--config");
+            args.add(resolve(basedir, configPath));
+        } else if (projectPath != null && !projectPath.isBlank()) {
+            args.add("--project");
+            args.add(projectPath);
+        }
+        if (base != null && !base.isBlank()) {
+            args.add("--base");
+            args.add(base);
+        }
+        if (candidate != null && !candidate.isBlank()) {
+            args.add("--candidate");
+            args.add(candidate);
+        }
+        if (ecosystem != null && !ecosystem.isBlank()) {
+            args.add("--ecosystem");
+            args.add(ecosystem);
+        }
+        if (executor != null && !executor.isBlank()) {
+            args.add("--executor");
+            args.add(executor);
+        }
+        if (network != null && !network.isBlank()) {
+            args.add("--network");
+            args.add(network);
+        }
+        args.add("--out");
+        args.add(new File(target, "relink-report.md").getAbsolutePath());
+        args.add("--json");
+        args.add(new File(target, "relink-summary.json").getAbsolutePath());
+        if (evidencePath != null && !evidencePath.isBlank()) {
+            args.add("--evidence");
+            args.add(resolve(basedir, evidencePath));
+        }
 
         if (module != null && !module.isBlank()) {
             args.add("--module");
@@ -79,6 +132,9 @@ public class RelinkVerifyMojo extends AbstractMojo {
         }
         if (failOnRegression) {
             args.add("--fail-on-regression");
+        }
+        if (failOnUnverified) {
+            args.add("--fail-on-unverified");
         }
 
         getLog().info("ReLink: " + String.join(" ", args));

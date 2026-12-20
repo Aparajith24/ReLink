@@ -13,6 +13,7 @@ import type {
   RefName,
   RemediationEvidence,
   RouteEvidence,
+  RunMode,
   RuntimeRefResult,
   SetupDiagnostic,
   TestFailure,
@@ -20,13 +21,16 @@ import type {
 } from "../core/types.js";
 import { sha256, type ArtifactStore } from "../core/artifacts.js";
 import { evaluatePolicy } from "../core/policy.js";
+import { resolveSecretTemplates } from "../core/redaction.js";
+import { runRuntimeProbes } from "../core/runtime.js";
 import {
   JavaUpgradeVerificationEngine,
+  type DiscoveredRoute,
   type EngineCommandEvent,
   type HttpCheckResult,
   type JavaEngineTelemetry,
+  type JavaRuntimeRunner,
   type RefVerifyResult,
-  type RunSummary,
 } from "../verification-engine.js";
 import { attemptRemediation, type RemediationAttempt } from "../remediation.js";
 import type { ExecutionEnvironment } from "../core/executor.js";
@@ -36,6 +40,8 @@ export interface JavaAdapterRunOptions {
   artifactStore: ArtifactStore;
   env: ExecutionEnvironment;
   secretValues?: Record<string, string>;
+  runId: string;
+  mode: RunMode;
 }
 
 export interface JavaAdapterOutput {
@@ -117,6 +123,17 @@ function lastMatchingCommand(
   return undefined;
 }
 
+function isMavenCommandName(command: string): boolean {
+  return (
+    command === "mvn" ||
+    command === "./mvnw" ||
+    command === "mvnw" ||
+    command === "mvnw.cmd" ||
+    command.endsWith("/mvn") ||
+    command.endsWith("/mvnw")
+  );
+}
+
 function lastMavenBuildCommand(
   commands: CommandRecord[],
   refName: RefName
@@ -124,8 +141,16 @@ function lastMavenBuildCommand(
   return lastMatchingCommand(
     commands,
     refName,
-    (command) => command.command === "mvn" && command.args.includes("test")
+    (command) => isMavenCommandName(command.command) && command.args.includes("test")
   );
+}
+
+function lastConfiguredCommand(
+  commands: CommandRecord[],
+  refName: RefName,
+  label: string
+): CommandRecord | undefined {
+  return lastMatchingCommand(commands, refName, (command) => command.label === label);
 }
 
 function lastMavenServiceCommand(
@@ -135,10 +160,10 @@ function lastMavenServiceCommand(
   return lastMatchingCommand(commands, refName, (command) => command.command === "java");
 }
 
-function makeProbeSpecs(summary: RunSummary): ProbeSpec[] {
+function makeDerivedProbeSpecs(routes: DiscoveredRoute[]): ProbeSpec[] {
   const specs: ProbeSpec[] = [];
   const names = new Set<string>();
-  for (const route of summary.probeRoutes) {
+  for (const route of routes) {
     const method = route.httpMethod as HttpMethod;
     const baseName = `${method} ${route.path}`;
     let name = baseName;
@@ -149,12 +174,29 @@ function makeProbeSpecs(summary: RunSummary): ProbeSpec[] {
       name,
       method,
       path: route.path,
-      body: route.inputJson ?? undefined,
+      ...(route.inputJson ? { body: route.inputJson } : {}),
       compareBody: false,
       source: "java-engine:derived",
     });
   }
   return specs;
+}
+
+function mergeProbeSpecs(configured: ProbeSpec[], derived: ProbeSpec[]): ProbeSpec[] {
+  const merged = [...configured];
+  const names = new Set(merged.map((probe) => probe.name));
+  const routes = new Set(merged.map((probe) => `${probe.method} ${probe.path}`));
+  for (const probe of derived) {
+    const routeKey = `${probe.method} ${probe.path}`;
+    if (routes.has(routeKey)) continue;
+    let name = probe.name;
+    let suffix = 2;
+    while (names.has(name)) name = `${probe.name} #${suffix++}`;
+    names.add(name);
+    routes.add(routeKey);
+    merged.push({ ...probe, name });
+  }
+  return merged;
 }
 
 function probeExecutionFromLegacy(
@@ -384,6 +426,44 @@ export class JavaSpringAdapter {
       },
     };
 
+    const runtimeRunner: JavaRuntimeRunner | undefined =
+      config.runtime.command && config.runtime.command.length > 0
+        ? async (input) => {
+            const runtimeContext: AdapterContext = {
+              repoRoot: config.repo,
+              projectDir: input.projectDir,
+              config,
+              runId: options.runId,
+              mode: options.mode,
+              refName: input.refName,
+              gitRef: input.gitRef,
+              commitSha: input.commitSha,
+              env,
+              secretValues: options.secretValues,
+            };
+            return runRuntimeProbes(runtimeContext, {
+              probes: mergeProbeSpecs(
+                config.probes,
+                makeDerivedProbeSpecs(input.probeRoutes)
+              ),
+              command: config.runtime.command,
+              commandSource: "config",
+            });
+          }
+        : undefined;
+
+    const commandEnv = config.commands.env
+      ? Object.fromEntries(
+          Object.entries(config.commands.env).map(([key, value]) => [
+            key,
+            resolveSecretTemplates(
+              value,
+              options.secretValues ?? {},
+              `commands.env.${key}`
+            ),
+          ])
+        )
+      : undefined;
     const engine = new JavaUpgradeVerificationEngine(
       config.repo,
       config.project,
@@ -393,7 +473,11 @@ export class JavaSpringAdapter {
       telemetry,
       env,
       env.cacheRoot ? path.join(env.cacheRoot, ".m2", "repository") : undefined,
-      config.commands.setup
+      config.commands.setup,
+      runtimeRunner,
+      commandEnv,
+      config.commands.build,
+      config.commands.test
     );
 
     const summary = await engine.run(
@@ -402,9 +486,16 @@ export class JavaSpringAdapter {
       config.remediated
     );
 
-    const specs = makeProbeSpecs(summary);
-    const buildCommand = (ref: RefName) => lastMavenBuildCommand(commands, ref);
-    const testCommand = (ref: RefName) => lastMavenBuildCommand(commands, ref);
+    const specs = mergeProbeSpecs(
+      config.probes,
+      makeDerivedProbeSpecs(summary.probeRoutes)
+    );
+    const buildCommand = (ref: RefName) =>
+      lastConfiguredCommand(commands, ref, "mvn-configured-build") ??
+      lastMavenBuildCommand(commands, ref);
+    const testCommand = (ref: RefName) =>
+      lastConfiguredCommand(commands, ref, "mvn-configured-test") ??
+      lastMavenBuildCommand(commands, ref);
     const serviceCommand = (ref: RefName) =>
       lastMavenServiceCommand([...commands, ...env.getCommands()], ref);
 
@@ -418,13 +509,15 @@ export class JavaSpringAdapter {
         testCmd?.id ?? null
       );
       const tests = makeTestOutcome(refResult, testCmd?.id ?? null);
-      const runtime = makeRuntime(
-        refResult,
-        specs,
-        refName,
-        refResult.commitSha,
-        serviceCommand(refName)
-      );
+      const runtime =
+        refResult.runtime ??
+        makeRuntime(
+          refResult,
+          specs,
+          refName,
+          refResult.commitSha,
+          serviceCommand(refName)
+        );
       return {
         refName,
         gitRef:
@@ -457,7 +550,11 @@ export class JavaSpringAdapter {
       : undefined;
 
     const limitations: string[] = [
-      "Java/Spring adapter uses the existing Maven/Spring engine; Gradle, Kotlin sources and WebFlux are not yet supported",
+      "Java/Spring Maven engine covers Maven + Spring MVC; Gradle uses the Gradle adapter, while Kotlin sources and WebFlux are not modeled",
+      "Maven engine honors configured commands.build and commands.test when set; otherwise it uses mvn test / test-compile",
+      runtimeRunner
+        ? "Maven runtime verification uses the configured runtime.command through the staged readiness/probe/dependency lifecycle"
+        : "Maven runtime verification uses legacy auto-detected JVM boot; configure runtime.command for staged readiness, probes and dependency services",
       env.mode === "docker"
         ? "Java Maven/JVM processes run in Docker containers; bytecode/JAR analysis tools still read artifacts on the host"
         : "The local executor runs Maven/JVM processes with the current user's permissions; no container sandbox is claimed",

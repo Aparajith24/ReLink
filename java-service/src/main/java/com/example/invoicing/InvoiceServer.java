@@ -47,7 +47,10 @@ public class InvoiceServer {
     }
 
     public static void main(String[] args) throws IOException {
-        int port = args.length > 0 ? Integer.parseInt(args[0]) : 18080;
+        int port =
+            args.length > 0
+                ? Integer.parseInt(args[0])
+                : Integer.parseInt(System.getenv().getOrDefault("PORT", "18080"));
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
 
         server.createContext("/health", exchange -> {

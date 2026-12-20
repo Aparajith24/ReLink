@@ -6,7 +6,6 @@ import type {
   CheckOutcome,
   DependencyChange,
   NormalizedConfig,
-  ProbeExecution,
   RefRun,
   SetupDiagnostic,
   TestFailure,
@@ -144,7 +143,6 @@ function parseNodeTests(output: string, resultOk: boolean): Omit<TestOutcome, "c
 }
 
 function runtimeCommand(
-  projectDir: string,
   manifest: PackageManifest | null,
   manager: PackageManager,
   config: NormalizedConfig
@@ -538,7 +536,7 @@ export class NodeAdapter {
 
     // Runtime probes from config + deterministic static derivation.
     const probes = deriveNodeProbes(projectDir, config.probes);
-    const runtime = runtimeCommand(projectDir, manifest, manager, config);
+    const runtime = runtimeCommand(manifest, manager, config);
     const runtimeResult = await runRuntimeProbes(ctx, {
       probes,
       command: runtime.command,
