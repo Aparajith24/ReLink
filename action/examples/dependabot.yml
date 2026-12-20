@@ -1,7 +1,8 @@
 name: ReLink verification
 
-# Copy this file into .github/workflows/ of a Java/Spring repository.
+# Copy this file into .github/workflows/ of a Java/Spring, Node/TypeScript or Python repository.
 # It runs on dependency-update PRs and comments the verification matrix.
+# Add the optional `config: relink.config.json` input to supply runtime commands and probes.
 # fail-on-regression is "false" during the trial: comment only, no merge blocking.
 
 on:

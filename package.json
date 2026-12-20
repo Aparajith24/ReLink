@@ -1,20 +1,19 @@
 {
   "name": "relink-cli",
   "version": "0.1.0",
-  "description": "ReLink \u2014 independent baseline/candidate verification for dependency upgrades in JavaScript/TypeScript, Python and Java/Spring",
+  "description": "ReLink — independent baseline/candidate verification for dependency upgrades in JavaScript/TypeScript, Python and Java/Spring",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "verify": "bun run src/cli.ts",
     "test": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/pipeline.test.ts test/services.test.ts test/docker.test.ts test/integration.test.ts",
-    "fixtures:setup": "bash scripts/setup-fixtures.sh",
-    "benchmark:setup": "bash scripts/benchmark-setup.sh",
-    "benchmark": "bun run scripts/benchmark-v2.ts",
-    "benchmark:report": "bun run scripts/report-v2.ts",
     "relink": "bun run src/cli.ts",
     "build:npm": "bun build src/cli.ts --target=node --format=esm --outfile=dist/cli.js && node scripts/postbuild-npm.mjs",
     "prepack": "bun run build:npm",
-    "docker:build": "bash scripts/build-docker.sh"
+    "docker:build": "bash scripts/build-docker.sh",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/pipeline.test.ts test/services.test.ts",
+    "check": "bun run typecheck && bun run test"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

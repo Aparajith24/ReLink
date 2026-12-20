@@ -53,7 +53,7 @@ requests from tools such as Dependabot, Renovate, Snyk or manual changes.
 | --- | --- | --- | --- | --- |
 | **JavaScript / TypeScript** | npm/pnpm/yarn/bun install detection (workspace-root aware), configured build/test, `node --check` fallback, Jest/Vitest/Mocha/node:test output parsing | Recursive workspace/nested `package.json` manifests; `package-lock.json` package version diffs and pnpm/yarn/bun lockfile change hashes | Configured + derived GET/HEAD probes from Express/Fastify-style route calls, Nest `@Get`/`@Head`, Next route handlers, OpenAPI/Swagger JSON/YAML (simple YAML subset), test requests; runtime HTTP comparison | No React/Playwright/browser, React Native or Electron; Node services only |
 | **Python** | Configured build/test, `python3 -m compileall`, pytest/unittest auto-discovery/output parsing; explicit `commands.install` (now with `commands.env`) | Recursive requirements/constraints files (includes/`-r`/`-c`), `pyproject.toml` PEP 621 dependencies, optional groups, dependency groups, Poetry tables and `setup.cfg` install_requires | Configured + derived GET/HEAD probes from Flask/FastAPI decorators, Flask `route(methods=...)`, Django `path()`/`url()` (template-free), OpenAPI, test client requests; runtime HTTP comparison | No automatic venv creation/lockfile resolver; no deep FastAPI/Django fixture/model support yet |
-| **Java / Spring (Maven)** | `mvn test` / `test-compile`, Surefire XML, JaCoCo, narrow generated JUnit probe/regression tests | Maven dependency tree diff, JAR/bytecode linkage (ASM + `javap`), parent-bump remediation experiments | Spring MVC route → controller/service graph, test-derived requests, live HTTP probes; source route discovery for `HttpServer` fixtures | Maven only (no Kotlin source/WebFlux/Testcontainers fixture startup); analysis helpers (`jar`/`javap`/ASM) still run on host artifacts; Gradle deep linkage not covered |
+| **Java / Spring (Maven)** | `mvn test` / `test-compile` (or configured `commands.build`/`commands.test`), Maven wrapper `mvnw` detection, Surefire XML, JaCoCo, narrow generated JUnit probe/regression tests | Maven dependency tree diff, JAR/bytecode linkage (ASM + `javap`), parent-bump remediation experiments | Configured `runtime.command` uses the staged readiness/probe/dependency lifecycle (HTTP/TCP); legacy auto-detected JVM boot remains the fallback when no runtime command is configured; Spring MVC route graph and source/test-derived probes | Maven only (no Kotlin source/WebFlux/Testcontainers fixture startup); analysis helpers (`jar`/`javap`/ASM) still run on host artifacts; Gradle deep linkage not covered |
 | **Java / Spring (Gradle)** | Gradle `classes/testClasses` and `test` with JUnit XML parsing (configured commands override) | Recursive build-file manifest dependency diffs (`implementation`, `api`, `compileOnly`, `runtimeOnly`, test configurations) across multi-module builds | Configured + source-derived GET/HEAD probes; runtime HTTP comparison | Manifest-line diff only (no resolved dependency graph), no bytecode/JAR linkage; Gradle projects without `pom.xml` are dispatched to this lightweight adapter |
 
 Anything not listed above is not claimed as supported.
@@ -289,9 +289,16 @@ Each result also carries structured classifications: `PRE_EXISTING_FAILURE`, `CA
 A passing build or test suite without runtime probes is **not** a verified behavior pass.
 Pre-existing baseline failures are recorded separately and never blamed on the candidate.
 
-See `docs/RELINK_PIPELINE_FAILURE_ANALYSIS.md` for the 16-PR benchmark failure analysis and the
-fixes made to dependency discovery, submodule/environment preparation, lifecycle stages, runtime
-probes and failure classification.
+The controlled test suite covers runtime regressions (Node, Flask/Python, Java Maven and Gradle),
+pre-existing failure attribution, monorepo services, submodule preparation, secret redaction,
+Docker isolation/cleanup and the four-state policy. The fixture suite is the primary source of
+truth; real-repository results depend on the configured service command, readiness check and
+probes.
+
+Validation snapshot: the automated suite passes **60 tests** across 8 files, including Docker
+fixtures. Real public dependency PRs validated during development included a NestJS starter Vite
+upgrade, a Render FastAPI workflow example, and a Spring Boot ThermoHub parent upgrade, all with
+live baseline/candidate HTTP probes.
 
 ## Evidence outputs
 
@@ -300,8 +307,8 @@ probes and failure classification.
   versions and commands.
 - **Summary JSON** (`relink.summary.v2`) — machine-readable policy/regressions/probes/refs.
 - **Evidence JSON** (`relink.evidence.v1`) — run/commit/config/execution environment metadata,
-  commands with exit code/timing/hashes/log references, tests, probes, route evidence, limitations,
-  policy and a typed `relink.behavior-graph.v1`.
+  commands with exit code/timing/hashes/log references, tests, probes, runtime lifecycle stages,
+  route evidence, limitations, policy and a typed `relink.behavior-graph.v1`.
 - **Command logs** — under `<artifactsDir>/<runId>/logs/`; secrets redacted; response bodies are
   not stored (status/body hash/byte count only).
 
@@ -327,6 +334,7 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: Aparajith24/ReLink/action@main
         with:
+          config: relink.config.json   # optional; supplies project, commands, runtime, probes
           project: .
           base: ${{ github.event.pull_request.base.sha }}
           candidate: ${{ github.event.pull_request.head.sha }}
@@ -347,12 +355,18 @@ trusted runner-only execution.
 ```bash
 mvn -f maven-plugin/pom.xml install
 mvn com.relink:relink-maven-plugin:0.1.0:verify \
-  -Drelink.base=origin/main -Drelink.candidate=HEAD \
+  -Drelink.config=relink.config.json \
+  -Drelink.executor=docker -Drelink.network=registry \
   -Drelink.failOnRegression=true
+# Or direct flags: -Drelink.base=origin/main -Drelink.candidate=HEAD
 ```
 
 The plugin invokes `npx --yes relink-cli` by default (override `-Drelink.command=...`) and writes
-`target/relink-report.md`, `target/relink-summary.json` and `target/relink-evidence.json`. The npm
+`target/relink-report.md`, `target/relink-summary.json` and `target/relink-evidence.json` (or the
+`relink.evidence` override); optional
+parameters include `relink.config`, `relink.base`, `relink.candidate`, `relink.project`,
+`relink.ecosystem`, `relink.executor`, `relink.network`, `relink.evidence`,
+`relink.failOnRegression` and `relink.failOnUnverified`. The npm
 package name is `relink-cli` because `relink` is already claimed on the public registry; publishing
 has not been performed and registry availability must be rechecked before publish.
 
@@ -405,22 +419,63 @@ service is implemented.
   model support, Gradle resolved-dependency/bytecode-linkage depth, real Spring Boot DB/auth
   fixture orchestration, and lockfile transitive diffs.
 - The GitHub Action/Maven plugin have not been exercised in a live hosted CI environment as part
-  of this repository's tests.
+  of this repository's tests. Both support an explicit config path so project runtime commands,
+  readiness checks, probes and secret references are used instead of auto-detected defaults.
+- Maven runtime commands configured via `runtime.command` use the staged lifecycle; without one,
+  Maven falls back to legacy auto-detected JVM boot and does not record the same stage model.
+- Maven deep verification uses configured `commands.build`/`commands.test` when supplied, otherwise
+  `mvn test`; `commands.env` is passed to Maven/setup commands and a local `mvnw` wrapper is detected.
+  Deep Java analysis still runs host-side `jar`/`javap`/ASM helpers against container artifacts.
 
 ## Contributing and license
 
 Contributions are welcome. Open an issue for substantial design changes; keep changes focused and
-add tests for behavior changes. Run `bun run test`, `bun run build:npm`, and Maven plugin/fixture
-checks for Maven-related changes. Sign off commits with `git commit -s` under the Developer
-Certificate of Origin (https://developercertificate.org/); no CLA is required. By contributing you
-agree your contributions are licensed under Apache-2.0. Do not submit code copied from
-incompatible licenses or employer-owned work without permission.
+add tests for behavior changes.
+
+### Repository layout
+
+- `src/cli.ts` — CLI argument parsing, demo mode and output paths.
+- `src/core/` — language-neutral config validation, run lifecycle, policy, plans, evidence,
+  reporting, redaction, local/Docker execution and runtime probes.
+- `src/adapters/` — Node/TypeScript, Python, Java Maven/Spring and Java Gradle adapters.
+- `src/verification-engine.ts`, `maven-adapter.ts`, `spring-graph.ts`, `java-source-analyzer.ts`,
+  `jacoco.ts`, `request-derivation.ts`, `test-generator.ts`, `bytecode-index.ts` — deep Java/Spring
+  static analysis and legacy Maven verification engine.
+- `test/` — automated unit, integration and Docker fixtures.
+- `java-service/` — controlled Maven SnakeYAML regression fixture.
+- `action/`, `.github/workflows/`, `maven-plugin/` — CI wrappers.
+- `tools/bytecode-indexer/` — ASM helper invoked for Java bytecode indexing.
+- `docker/` — sandbox images for Node, Python and Java.
+
+### Contributor checks
+
+```bash
+bun install
+bun run typecheck       # TypeScript strict check
+bun run test:unit       # fast tests (no Docker containers required)
+bun run test            # full suite including Docker fixtures when available
+bun run check           # typecheck + full suite
+bun run build:npm       # bundled CLI in dist/cli.js
+bun run docker:build    # build the three sandbox images
+mvn -q -f maven-plugin/pom.xml package -DskipTests
+```
+
+Docker fixtures skip when Docker or the sandbox images are unavailable; run `bun run docker:build`
+first for full coverage. Add a controlled regression fixture whenever changing probe derivation,
+dependency parsing, execution isolation or failure classification.
+
+Sign off commits with `git commit -s` under the Developer Certificate of Origin
+(https://developercertificate.org/); no CLA is required. By contributing you agree your
+contributions are licensed under Apache-2.0. Do not submit code copied from incompatible licenses
+or employer-owned work without permission.
 
 Report security issues privately via GitHub security advisories:
 https://github.com/Aparajith24/ReLink/security/advisories/new — do not open public issues for
 vulnerabilities. Include affected commit/version, reproduction and impact; redact secrets/logs.
 
 **License:** Apache License 2.0 — see `LICENSE` and `NOTICE`.
+
+### Third-party notices
 
 ReLink's own source is licensed under Apache-2.0. Third-party components (not vendored) used by
 manifests/tools/tests include: TypeScript (Apache-2.0), `@types/node` and `undici-types` (MIT), ASM

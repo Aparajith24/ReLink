@@ -1,8 +1,12 @@
 name: ReLink upgrade verification
 description: Verifies a dependency-upgrade ref against its baseline, comments the matrix on the PR, and can fail the job on a runtime regression
 inputs:
+  config:
+    description: Optional path to relink.config.json relative to the repository root
+    required: false
+    default: ""
   project:
-    description: Project path inside the repository (Maven, Node or Python)
+    description: Project path inside the repository (Maven, Node or Python); ignored when config selects one
     required: false
     default: "."
   base:
@@ -105,6 +109,7 @@ runs:
       env:
         RELINK_HOME: ${{ github.action_path }}/..
         WORKSPACE: ${{ github.workspace }}
+        CONFIG: ${{ inputs.config }}
         PROJECT: ${{ inputs.project }}
         BASE: ${{ inputs.base }}
         CANDIDATE: ${{ inputs.candidate }}
@@ -120,7 +125,12 @@ runs:
         SUMMARY_PATH="$WORKSPACE/$SUMMARY"
         EVIDENCE_PATH="$WORKSPACE/relink-evidence.json"
         cd "$RELINK_HOME"
-        args=(--repo "$WORKSPACE" --project "$PROJECT" --base "$BASE" --candidate "$CANDIDATE" --out "$OUT_PATH" --json "$SUMMARY_PATH" --evidence "$EVIDENCE_PATH" --executor "$EXECUTOR" --network "$NETWORK")
+        args=(--repo "$WORKSPACE" --base "$BASE" --candidate "$CANDIDATE" --out "$OUT_PATH" --json "$SUMMARY_PATH" --evidence "$EVIDENCE_PATH" --executor "$EXECUTOR" --network "$NETWORK")
+        if [ -n "$CONFIG" ]; then
+          args+=(--config "$WORKSPACE/$CONFIG")
+        else
+          args+=(--project "$PROJECT")
+        fi
         if [ "$FAIL_ON_REGRESSION" = "true" ]; then
           args+=(--fail-on-regression)
         fi
