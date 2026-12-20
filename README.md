@@ -96,9 +96,13 @@ error. See [Setup](#setup) for the image list and full configuration.
   config and explicit blockers without modifying project source or reading real `.env` files.
 - Cheap `--smoke` candidate preflight: one temporary worktree, optional install/setup/build,
   runtime start/readiness and one safe probe; no test suite and no baseline comparison.
+- Opt-in AI configuration planning/repair (`--ai-config`): schema-constrained proposals from the
+  structured discovery profile and smoke diagnostics, strict validation, deterministic execution
+  authority, audit logs and no secret values in prompts; AI-proposed probes are GET/HEAD only
+  without assertions/expectedStatus/normalization.
 - GitHub composite Action, Maven plugin wrapper and a CLI (`relink`) with explicit `--demo`.
 - Automated tests covering config, state/policy, evidence, probes, secrets, monorepo services,
-  Docker isolation/cleanup, and controlled Node/Python/Flask/Java Maven/Java Gradle fixtures.
+  Docker isolation/cleanup, AI config planning, and controlled Node/Python/Flask/Java Maven/Gradle fixtures.
 
 ### Currently supported stacks
 
@@ -191,8 +195,48 @@ remain strict: `requireRuntimeProbes: true`, so a run without live probes is `UN
 `execution.network: "registry"` (review it before use). If `--base`/`--candidate` are omitted with
 `--discover`, the output uses `HEAD/HEAD` only for discovery and warns you to set real refs.
 
-Discovery is deterministic and does not use AI. A future opt-in config-planning/repair pass can
-use this structured profile and diagnostics; the verification verdict will remain deterministic.
+Discovery is deterministic and does not use AI by default. `--ai-config` is an explicit opt-in
+that uses this profile and smoke diagnostics to propose a validated configuration; the
+verification verdict, execution and policy comparison remain deterministic.
+
+### Opt-in AI config planning and repair
+
+Enable the planning pass explicitly with `--auto-config --ai-config` (or repair a failed smoke
+preflight with `--smoke --ai-config`):
+
+```bash
+# Discovery -> AI proposal -> schema validation -> deterministic verification
+RELINK_AI_API_KEY=... bun run src/cli.ts --auto-config --ai-config \
+  --repo /path/to/your/repo --base origin/main --candidate HEAD \
+  --ai-model gpt-4o-mini --ai-log /tmp/relink-ai-audit.json
+
+# Smoke failed -> AI repair from sanitized diagnostics -> smoke retry
+bun run src/cli.ts --config relink.config.json --smoke --ai-config \
+  --ai-endpoint http://127.0.0.1:8787/v1/chat/completions \
+  --ai-model local-model --ai-log /tmp/relink-ai-audit.json
+```
+
+Environment values: `RELINK_AI_API_KEY` (or `OPENAI_API_KEY`), `RELINK_AI_ENDPOINT` (default
+OpenAI-compatible chat-completions endpoint) and `RELINK_AI_MODEL` (default `gpt-4o-mini`).
+`--ai-endpoint`, `--ai-model` and `--ai-log` override those values. The default OpenAI endpoint
+requires an API key; custom local endpoints can run without one.
+
+Safety and audit rules:
+
+- Only `project`, `ecosystem`, `commands`, `runtime` and `probes` may be proposed. Repository refs,
+  secrets, execution settings, outputs and verification policy are preserved or forbidden.
+- Probes are restricted to read-only `GET`/`HEAD` paths; assertions, `expectedStatus`,
+  normalization, headers/body, repeat counts and latency thresholds are rejected.
+- No source file contents, host secret values or real `.env` values are sent. Repository profile,
+  CI metadata and diagnostics are treated as untrusted data (prompt-injection resistant by rule).
+- Every proposal is validated with the existing strict config validator and verification plan;
+  any validation or plan blocker is recorded and retried up to the attempt limit.
+- The deterministic verification engine and baseline/candidate policy remain the sole source of
+  `VERIFIED`/`REGRESSION` decisions. AI planning cannot change a policy decision.
+- `--ai-log <path>` writes `relink.ai-audit.v1` with model, endpoint host, request/response hashes,
+  validation errors, rationale, accepted config hash and plan hash; API keys are never written.
+- The accepted configuration is marked `ai:config-plan` in `configSources` and shown in the
+  Markdown report / `relink.smoke.v1` evidence.
 
 ### Cheap smoke preflight
 
@@ -391,6 +435,10 @@ bun run src/cli.ts \
 | `--auto-config` | Discover and verify with generated config (requires explicit `--base`/`--candidate`) |
 | `--ignore-discovery-blockers` | With `--auto-config`, run despite discovery blockers (strict gates still apply) |
 | `--smoke` | Cheap candidate-only install/build/start/readiness/one-probe preflight (not full verification) |
+| `--ai-config` | Opt-in AI config proposal/repair; requires `--auto-config` or `--smoke` |
+| `--ai-endpoint <url>` | OpenAI-compatible chat-completions endpoint (or `RELINK_AI_ENDPOINT`) |
+| `--ai-model <name>` | AI model name (or `RELINK_AI_MODEL`; default `gpt-4o-mini`) |
+| `--ai-log <path>` | Write `relink.ai-audit.v1` planning audit JSON (requires `--ai-config`) |
 | `--fail-on-regression` | Exit 1 when candidate-only regressions are found |
 | `--fail-on-unverified` | Exit 1 unless policy decision is `VERIFIED` |
 | `--demo` | Explicit demo: ephemeral Java SnakeYAML fixture (not a hidden fallback) |
@@ -503,16 +551,16 @@ Pre-existing baseline failures are recorded separately and never blamed on the c
 | Check | Result |
 | --- | --- |
 | `bun run typecheck` | Pass |
-| `bun run test` | **75 pass, 6 skip, 0 fail**; 480 `expect()` calls across 11 files; ~73s (6 Docker fixture tests skipped because the Docker daemon was unavailable on this run) |
-| `bun run build:npm` | Pass; bundled `dist/cli.js` (`0.49 MB`) |
-| `npm pack --dry-run` | Pass; 6 files, 128.9 kB tarball |
+| `bun run test` | **83 pass, 6 skip, 0 fail**; 538 `expect()` calls across 12 files; ~73s (6 Docker fixture tests skipped because the Docker daemon was unavailable on this run) |
+| `bun run build:npm` | Pass; bundled `dist/cli.js` (`0.52 MB`) |
+| `npm pack --dry-run` | Pass; 6 files, 138.1 kB tarball |
 | `mvn -q -f maven-plugin/pom.xml package -DskipTests` | Pass |
 
 The test files cover config/validation, state transitions, policy/classification, evidence and
 behavior graph, probe derivation, semantic assertions, response normalization, repeated probes,
 latency comparisons, secrets/redaction, monorepo services, submodule preparation, Docker
-isolation/timeout/cleanup, deterministic discovery/auto-config, smoke preflight, and controlled
-regression fixtures.
+isolation/timeout/cleanup, deterministic discovery/auto-config, smoke preflight, opt-in AI config
+planning/repair, and controlled regression fixtures.
 
 ### Controlled regression fixtures
 
@@ -528,6 +576,7 @@ regression fixtures.
 | Historical evidence fixture | Prior regression/probe/graph evidence is loaded, merged, used to prioritize risky probes, and produces recurrence recommendations |
 | Deterministic discovery / auto-config fixture | Node workspace, FastAPI and Spring Boot profiles generate valid configs with runtime/probes; external services and env blockers are reported honestly; generated Node config runs live probes and catches a candidate-only `500` regression |
 | Smoke preflight fixture | Candidate-only install/start/readiness and one health probe pass or fail; missing runtime/probes returns `BLOCKED`; worktree is cleaned up on all paths |
+| AI config planning / repair fixture | Mock OpenAI-compatible endpoint returns proposals; forbidden assertions/expectedStatus/normalization/secret refs are rejected and retried; accepted local smoke runs a live HTTP probe; CLI writes `relink.ai-audit.v1` without API keys; repaired smoke succeeds |
 
 ### Real dependency PR validation
 
@@ -569,7 +618,10 @@ missing start scripts, Python install failures, nested project roots and heavy S
 Two generic fixes came out of it: empty bytecode index inputs no longer crash and Node
 `scripts.start:prod` is now used as a runtime fallback. The same-commit benchmark measures false
 regressions and runtime reachability; it cannot estimate false-`VERIFIED` rates for real bugs —
-the controlled semantic fixtures cover that direction.
+the controlled semantic fixtures cover that direction. This 21-repository run predates the
+current CLI `--auto-config`/`--smoke`/opt-in `--ai-config` implementation and the final
+deterministic discovery polish; a fresh live benchmark requires Docker plus an AI API key and has
+not been rerun in this environment.
 
 `INCONCLUSIVE` repositories: `fastapi-crud-sync`, `flask-realworld-example-app`,
 `full-stack-fastapi-postgresql`, `full-stack-fastapi-template`, `gs-scheduling-tasks`,
