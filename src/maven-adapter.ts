@@ -81,8 +81,9 @@ export class MavenDependencyAdapter {
 
     const nodes: MavenNode[] = [];
     const parentStack: Array<{ depth: number; coord: string }> = [];
+    const cleanOutput = output.replace(/\x1b\[[0-9;]*m/g, "");
 
-    for (const rawLine of output.split("\n")) {
+    for (const rawLine of cleanOutput.split("\n")) {
       if (!rawLine.startsWith("[INFO] ")) continue;
       const line = rawLine.slice(7);
       const treeMatch = /^([|+\\ -]+)(.+)$/.exec(line);

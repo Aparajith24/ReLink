@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExecutionEnvironment } from "./executor.js";
-import type { RefName } from "./types.js";
+import type { RefName, SetupDiagnostic } from "./types.js";
 
 export class GitValidationError extends Error {
   constructor(message: string) {
@@ -17,6 +17,7 @@ export interface WorktreeHandle {
   commitSha: string;
   worktreeDir: string;
   projectDir: string;
+  setupDiagnostics: SetupDiagnostic[];
   cleanup: () => Promise<void>;
 }
 
@@ -66,6 +67,40 @@ export async function resolveCommit(
   return sha;
 }
 
+export async function initializeSubmodules(
+  env: ExecutionEnvironment,
+  worktreeDir: string,
+  refName: RefName,
+  commitSha: string
+): Promise<SetupDiagnostic[]> {
+  if (!fs.existsSync(path.join(worktreeDir, ".gitmodules"))) return [];
+  const result = await env.run("git", ["submodule", "update", "--init", "--recursive"], {
+    cwd: worktreeDir,
+    label: `submodules-${refName}`,
+    ref: refName,
+    commitSha,
+    timeoutMs: 180_000,
+  });
+  if (result.result.ok) {
+    return [{
+      code: "SUBMODULES_INITIALIZED",
+      stage: "git",
+      severity: "info",
+      message: "Git submodules initialized in temporary worktree",
+      ref: refName,
+      commandId: result.record.id,
+    }];
+  }
+  return [{
+    code: "SUBMODULES_INIT_FAILED",
+    stage: "git",
+    severity: "error",
+    message: `Git submodule initialization failed: ${(result.result.error ?? result.result.stderr.trim()) || "unknown error"}`,
+    ref: refName,
+    commandId: result.record.id,
+  }];
+}
+
 export async function createWorktree(
   env: ExecutionEnvironment,
   repoRoot: string,
@@ -111,12 +146,14 @@ export async function createWorktree(
   }
 
   let cleaned = false;
+  const setupDiagnostics = await initializeSubmodules(env, worktreeDir, refName, commitSha);
   return {
     refName,
     gitRef,
     commitSha,
     worktreeDir,
     projectDir,
+    setupDiagnostics,
     cleanup: async () => {
       if (cleaned) return;
       cleaned = true;

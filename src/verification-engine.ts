@@ -5,7 +5,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { sha256 } from "./core/artifacts.js";
 import { buildSafeEnv, type ExecResult, type ExecutionEnvironment } from "./core/executor.js";
-import type { RefName } from "./core/types.js";
+import type { RefName, SetupDiagnostic } from "./core/types.js";
 import {
   MavenDependencyAdapter,
   MavenNode,
@@ -30,6 +30,7 @@ import {
 import { CoverageReport, runJacoco } from "./jacoco.js";
 import { deriveRequestsFromTests } from "./request-derivation.js";
 import { detectLayout, findSurefireReports, moduleDirs } from "./project-layout.js";
+import { diffMavenPomDeclarations } from "./maven-pom-dependencies.js";
 import {
   diffNodeDependencies,
   installAndTest,
@@ -96,6 +97,7 @@ export interface RefVerifyResult {
   generated: TestSummary | null;
   http: HttpCheckResult[];
   dependencyGraph: MavenNode[];
+  diagnostics?: SetupDiagnostic[];
 }
 
 export interface BaselineProbe {
@@ -120,6 +122,7 @@ export interface RunSummary {
   baseline: RefVerifyResult;
   candidate: RefVerifyResult;
   remediated?: RefVerifyResult;
+  diagnostics?: SetupDiagnostic[];
 }
 
 interface SurefireClassResult {
@@ -189,6 +192,8 @@ export class JavaUpgradeVerificationEngine {
   private adapter: MavenDependencyAdapter;
   private refLabels = new Map<string, RefName>();
   private telemetryContext?: { ref?: RefName; commitSha?: string };
+  private diagnosticsByRef = new Map<RefName, SetupDiagnostic[]>();
+  private globalDiagnostics: SetupDiagnostic[] = [];
 
   constructor(
     private repoRoot: string,
@@ -201,29 +206,32 @@ export class JavaUpgradeVerificationEngine {
     private m2Repo?: string,
     private setupCommand?: string[]
   ) {
-    const docker = this.executionEnv?.mode === "docker" ? this.executionEnv : undefined;
     this.adapter = new MavenDependencyAdapter({
       m2Repo: this.m2Repo,
-      runMaven: docker
-        ? (args, cwd, timeoutMs) => {
-            if (!docker.runSync) {
-              return { ok: false, stdout: "", stderr: "", error: "Docker environment lacks runSync" };
-            }
-            const result = docker.runSync("mvn", args, {
-              cwd,
-              label: "mvn-dependency-tree",
-              timeoutMs: timeoutMs ?? 300_000,
-              ref: this.telemetryContext?.ref,
-              commitSha: this.telemetryContext?.commitSha,
-            });
-            return {
-              ok: result.ok,
-              stdout: result.stdout,
-              stderr: result.stderr,
-              error: result.error,
-            };
-          }
-        : undefined,
+      runMaven: (args, cwd, timeoutMs) => {
+        const result = this.runTool("mvn", args, {
+          cwd,
+          label: "mvn-dependency-tree",
+          timeoutMs: timeoutMs ?? 300_000,
+          ref: this.telemetryContext?.ref,
+          commitSha: this.telemetryContext?.commitSha,
+        });
+        const errorLines = (result.stderr || result.stdout)
+          .replace(/\x1b\[[0-9;]*m/g, "")
+          .split(/\r?\n/)
+          .filter((line) => /\[ERROR\]|Exception|error:/i.test(line));
+        return {
+          ok: result.ok,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          error:
+            result.ok
+              ? undefined
+              : result.error ??
+                (errorLines.slice(0, 4).join(" | ").slice(0, 800) ||
+                  (result.stderr || result.stdout).trim().slice(-800)),
+        };
+      },
     });
   }
 
@@ -334,6 +342,35 @@ export class JavaUpgradeVerificationEngine {
     };
   }
 
+  private recordDiagnostic(ref: RefName | undefined, diagnostic: SetupDiagnostic): void {
+    if (ref) {
+      const list = this.diagnosticsByRef.get(ref) ?? [];
+      list.push(diagnostic);
+      this.diagnosticsByRef.set(ref, list);
+    } else {
+      this.globalDiagnostics.push(diagnostic);
+    }
+  }
+
+  private tryResolveGraph(projectDir: string, ref?: RefName): MavenNode[] {
+    try {
+      return this.adapter.resolveDependencyGraph(projectDir);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const projectResolutionFailure =
+        /Some problems were encountered|ProjectBuildingException|Non-resolvable|Could not resolve|dependencies\.dependency\.version/i.test(
+          message
+        );
+      this.recordDiagnostic(ref, {
+        code: projectResolutionFailure ? "MAVEN_PROJECT_RESOLUTION_FAILED" : "DEPENDENCY_TREE_FAILED",
+        stage: projectResolutionFailure ? "build" : "environment",
+        severity: "warning",
+        message: `Maven dependency:tree failed (${projectResolutionFailure ? "project/POM resolution" : "tool/environment"}); continuing with manifest-level dependency discovery: ${message}`,
+      });
+      return [];
+    }
+  }
+
   private async withWorktree<T>(
     ref: string,
     fn: (ctx: { projectDir: string; commitSha: string }) => Promise<T> | T
@@ -381,15 +418,42 @@ export class JavaUpgradeVerificationEngine {
       }
       added = true;
       this.executionEnv?.registerWorkspace(dir);
+      if (fs.existsSync(path.join(dir, ".gitmodules"))) {
+        const submodules = this.runTool("git", ["submodule", "update", "--init", "--recursive"], {
+          cwd: dir,
+          label: "git-submodules",
+          ref: refName,
+          commitSha,
+          timeoutMs: 180_000,
+        });
+        this.recordDiagnostic(refName, {
+          code: submodules.ok ? "SUBMODULES_INITIALIZED" : "SUBMODULES_INIT_FAILED",
+          stage: "git",
+          severity: submodules.ok ? "info" : "error",
+          message: submodules.ok
+            ? "Git submodules initialized in temporary worktree"
+            : `Git submodule initialization failed: ${(submodules.error ?? submodules.stderr.trim()) || "unknown error"}`,
+          ref: refName,
+        });
+      }
       const projectDir = path.resolve(dir, this.projectSubpath);
       if (this.setupCommand && this.setupCommand.length > 0) {
-        this.runTool(this.setupCommand[0], this.setupCommand.slice(1), {
+        const setup = this.runTool(this.setupCommand[0], this.setupCommand.slice(1), {
           cwd: projectDir,
           label: "setup",
           ref: refName,
           commitSha,
           timeoutMs: 120_000,
         });
+        if (!setup.ok) {
+          this.recordDiagnostic(refName, {
+            code: "JAVA_SETUP_FAILED",
+            stage: "setup",
+            severity: "error",
+            message: setup.error ?? setup.stderr.trim() ?? "configured Java setup command failed",
+            ref: refName,
+          });
+        }
       }
       return await fn({ projectDir, commitSha });
     } finally {
@@ -708,7 +772,7 @@ export class JavaUpgradeVerificationEngine {
 
   async inspect(ref: string): Promise<{ graph: MavenNode[]; analysis: SourceAnalysis }> {
     return this.withWorktree(ref, ({ projectDir }) => ({
-      graph: this.adapter.resolveDependencyGraph(projectDir),
+      graph: this.tryResolveGraph(projectDir, this.refLabels.get(ref)),
       analysis: this.analyzeProject(projectDir, { packages: [], simpleClassNames: [] }),
     }));
   }
@@ -722,7 +786,7 @@ export class JavaUpgradeVerificationEngine {
 
   async getGraph(ref: string): Promise<MavenNode[]> {
     return this.withWorktree(ref, ({ projectDir }) =>
-      this.adapter.resolveDependencyGraph(projectDir)
+      this.tryResolveGraph(projectDir, this.refLabels.get(ref))
     );
   }
 
@@ -807,7 +871,7 @@ export class JavaUpgradeVerificationEngine {
     probeRoutes: DiscoveredRoute[]
   ): Promise<RefVerifyResult> {
     return this.withWorktree(ref, async ({ projectDir, commitSha }) => {
-      const graph = this.adapter.resolveDependencyGraph(projectDir);
+      const graph = this.tryResolveGraph(projectDir, this.refLabels.get(ref));
 
       const canGenerate = !detectLayout(projectDir).multiModule;
       const goldenByMethod = new Map(probe.goldens.map((g) => [g.methodName, g.value]));
@@ -850,6 +914,7 @@ export class JavaUpgradeVerificationEngine {
           generatedResults.length > 0 ? summarize(generatedResults) : null,
         http,
         dependencyGraph: graph,
+        diagnostics: this.diagnosticsByRef.get(this.refLabels.get(ref) ?? "baseline") ?? [],
       };
     });
   }
@@ -1075,6 +1140,29 @@ export class JavaUpgradeVerificationEngine {
     const impact = this.adapter.analyzeUpgradeImpact(baseGraph, candGraph, {
       skipLinkage: this.skipLinkage,
     });
+    const pomChanges = await this.withWorktree(base, async ({ projectDir: baseProjectDir }) =>
+      this.withWorktree(candidate, ({ projectDir: candProjectDir }) =>
+        diffMavenPomDeclarations(baseProjectDir, candProjectDir)
+      )
+    );
+    for (const pomChange of pomChanges) {
+      const duplicate = impact.changes.some(
+        (change) =>
+          change.groupId === pomChange.groupId &&
+          change.artifactId === pomChange.artifactId &&
+          change.oldVersion === pomChange.from &&
+          change.newVersion === pomChange.to
+      );
+      if (duplicate) continue;
+      impact.changes.push({
+        groupId: pomChange.groupId,
+        artifactId: pomChange.artifactId,
+        oldVersion: pomChange.from,
+        newVersion: pomChange.to,
+        isTransitive: pomChange.kind !== "parent",
+        parentDirectArtifact: pomChange.kind === "parent" ? "parent-pom" : null,
+      });
+    }
 
     let changedJars = this.collectChangedJars(impact);
     if (impact.changes.length > 0 && changedJars.length === 0) {
@@ -1141,6 +1229,7 @@ export class JavaUpgradeVerificationEngine {
       baseline,
       candidate: candidateResult,
       remediated: remediatedResult,
+      diagnostics: [...this.globalDiagnostics, ...Array.from(this.diagnosticsByRef.values()).flat()],
     };
   }
 }
