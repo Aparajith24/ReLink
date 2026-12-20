@@ -232,10 +232,18 @@ export function buildVerificationPlan(config: NormalizedConfig): VerificationPla
   const missingConfiguration: string[] = [];
   const blockers: string[] = [];
 
+  const mavenLegacyRuntime =
+    config.ecosystem === "java-spring" && fs.existsSync(path.join(projectDir, "pom.xml"));
   if (config.verification.requireRuntimeProbes) {
     if (!runtime.command || runtime.command.length === 0) {
-      missingConfiguration.push("runtime.command is not configured");
-      blockers.push("required runtime probe coverage has no runtime.command");
+      if (mavenLegacyRuntime) {
+        missingConfiguration.push(
+          "runtime.command is not configured; Maven engine will attempt legacy auto-detected JVM boot"
+        );
+      } else {
+        missingConfiguration.push("runtime.command is not configured");
+        blockers.push("required runtime probe coverage has no runtime.command");
+      }
     }
     if (probes.length === 0) {
       missingConfiguration.push("no probes configured or derived");

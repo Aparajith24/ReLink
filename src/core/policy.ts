@@ -138,9 +138,11 @@ export function compareProbes(
     const reasons: string[] = [];
     const bCode = base?.httpStatus ?? null;
     const cCode = cand?.httpStatus ?? null;
+    const basePass = baseStatus === "PASS";
+    const candPass = candStatus === "PASS";
 
-    if (bCode === cCode) {
-      if (bCode === null) {
+    if (basePass && candPass) {
+      if (bCode === null || cCode === null) {
         comparisons.push({
           probe: spec,
           baseline: base,
@@ -148,23 +150,30 @@ export function compareProbes(
           remediated: rem,
           classification: "unknown",
           status: "UNKNOWN",
-          reasons: ["probe did not return an HTTP status on either ref"],
+          reasons: ["passing probe did not include an HTTP status"],
         });
         continue;
       }
-      const preexisting = bCode >= 400 || baseStatus === "FAIL";
-      if (preexisting) {
-        reasons.push(
-          `same failing behaviour on baseline and candidate (${probeFailureLabel(bCode)})`
-        );
+      if (bCode !== cCode) {
+        reasons.push(`response status changed from ${bCode} to ${cCode}`);
         comparisons.push({
           probe: spec,
           baseline: base,
           candidate: cand,
           remediated: rem,
-          classification: "unchanged_failure",
+          classification: "candidate_regression",
           status: "FAIL",
           reasons,
+        });
+        regressions.push({
+          id: `probe:${spec.name}:status`,
+          kind: "runtime-probe",
+          name: spec.name,
+          message: `probe ${spec.name} (${spec.method} ${spec.path}) status changed from HTTP ${bCode} to HTTP ${cCode}`,
+          baseline: String(bCode),
+          candidate: String(cCode),
+          probe: spec.name,
+          commandId: cand?.commandId ?? null,
         });
         continue;
       }
@@ -196,7 +205,7 @@ export function compareProbes(
         });
         continue;
       }
-      reasons.push(`same HTTP status on baseline and candidate (${bCode})`);
+      reasons.push(`same passing HTTP status on baseline and candidate (${bCode})`);
       if (spec.compareBody === false && base?.bodySha256 !== cand?.bodySha256) {
         reasons.push("response body differs but compareBody is false; status-only gate");
       }
@@ -212,8 +221,10 @@ export function compareProbes(
       continue;
     }
 
-    if (bCode !== null && cCode !== null && bCode < 400 && cCode >= 400) {
-      reasons.push(`candidate regressed from ${bCode} to ${cCode}`);
+    if (basePass && !candPass) {
+      reasons.push(
+        `candidate probe failed while baseline passed (${probeFailureLabel(bCode)} -> ${probeFailureLabel(cCode)})`
+      );
       comparisons.push({
         probe: spec,
         baseline: base,
@@ -227,17 +238,19 @@ export function compareProbes(
         id: `probe:${spec.name}:status`,
         kind: "runtime-probe",
         name: spec.name,
-        message: `probe ${spec.name} (${spec.method} ${spec.path}) changed from HTTP ${bCode} to HTTP ${cCode}`,
-        baseline: String(bCode),
-        candidate: String(cCode),
+        message: `probe ${spec.name} (${spec.method} ${spec.path}) changed from passing ${probeFailureLabel(bCode)} to failing ${probeFailureLabel(cCode)}`,
+        baseline: probeFailureLabel(bCode),
+        candidate: probeFailureLabel(cCode),
         probe: spec.name,
         commandId: cand?.commandId ?? null,
       });
       continue;
     }
 
-    if (bCode !== null && cCode !== null && bCode >= 400 && cCode < 400) {
-      reasons.push(`behaviour changed from failing baseline HTTP ${bCode} to candidate HTTP ${cCode}`);
+    if (!basePass && candPass) {
+      reasons.push(
+        `behaviour changed from failing baseline ${probeFailureLabel(bCode)} to passing candidate ${probeFailureLabel(cCode)}`
+      );
       comparisons.push({
         probe: spec,
         baseline: base,
@@ -250,26 +263,30 @@ export function compareProbes(
       continue;
     }
 
-    if (bCode !== null && cCode !== null && bCode < 400 && cCode < 400) {
-      reasons.push(`response status changed from ${bCode} to ${cCode}`);
+    if (bCode === cCode) {
+      if (bCode === null) {
+        comparisons.push({
+          probe: spec,
+          baseline: base,
+          candidate: cand,
+          remediated: rem,
+          classification: "unknown",
+          status: "UNKNOWN",
+          reasons: ["probe did not return an HTTP status on either ref"],
+        });
+        continue;
+      }
+      reasons.push(
+        `same failing behaviour on baseline and candidate (${probeFailureLabel(bCode)})`
+      );
       comparisons.push({
         probe: spec,
         baseline: base,
         candidate: cand,
         remediated: rem,
-        classification: "candidate_regression",
+        classification: "unchanged_failure",
         status: "FAIL",
         reasons,
-      });
-      regressions.push({
-        id: `probe:${spec.name}:status`,
-        kind: "runtime-probe",
-        name: spec.name,
-        message: `probe ${spec.name} (${spec.method} ${spec.path}) status changed from HTTP ${bCode} to HTTP ${cCode}`,
-        baseline: String(bCode),
-        candidate: String(cCode),
-        probe: spec.name,
-        commandId: cand?.commandId ?? null,
       });
       continue;
     }
@@ -287,7 +304,7 @@ export function compareProbes(
       continue;
     }
 
-    reasons.push(`HTTP status changed from ${bCode} to ${cCode} between failing responses`);
+    reasons.push(`HTTP status changed from ${probeFailureLabel(bCode)} to ${probeFailureLabel(cCode)} between failing responses`);
     comparisons.push({
       probe: spec,
       baseline: base,

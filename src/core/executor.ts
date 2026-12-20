@@ -1223,7 +1223,6 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
 
   startService(command: string, args: string[], options: RunOptions): RunningService {
     const prepared = this.dockerArgsFor(command, args, options);
-    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     const startedAt = new Date().toISOString();
     const startedMs = Date.now();
     const id = this.nextId(options.label);

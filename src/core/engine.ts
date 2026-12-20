@@ -57,7 +57,6 @@ function makeRunId(): string {
 }
 
 function checkForRef(
-  run: RefRun,
   refName: "baseline" | "candidate" | "remediated",
   check: CheckOutcome
 ): CheckOutcome {
@@ -76,9 +75,9 @@ function collectEvidenceChecks(
   const checks: CheckOutcome[] = [];
   const add = (run: RefRun | undefined, refName: "baseline" | "candidate" | "remediated") => {
     if (!run) return;
-    if (run.setup) checks.push(checkForRef(run, refName, run.setup));
-    if (run.install) checks.push(checkForRef(run, refName, run.install));
-    checks.push(checkForRef(run, refName, run.build));
+    if (run.setup) checks.push(checkForRef(refName, run.setup));
+    if (run.install) checks.push(checkForRef(refName, run.install));
+    checks.push(checkForRef(refName, run.build));
     checks.push({
       id: `${refName}:tests`,
       kind: "test",
@@ -318,6 +317,8 @@ export async function runVerification(
         artifactStore,
         env,
         secretValues,
+        runId,
+        mode,
       });
       baselineRun = output.baseline;
       candidateRun = output.candidate;
@@ -467,6 +468,10 @@ export async function runVerification(
       ...(candidateRun.runtime?.probes ?? []),
       ...(remediatedRun?.runtime?.probes ?? []),
     ];
+    const runtimeStages = [baselineRun, candidateRun, remediatedRun]
+      .filter((run): run is RefRun => Boolean(run))
+      .map((run) => ({ ref: run.refName, stages: run.runtime?.stages ?? [] }))
+      .filter((entry) => entry.stages.length > 0);
     const allTests = [baselineRun, candidateRun, remediatedRun]
       .filter((run): run is RefRun => Boolean(run))
       .map((run) => ({
@@ -531,6 +536,7 @@ export async function runVerification(
       tests: allTests,
       probes: allProbes,
       probeComparisons: evaluation.probeComparisons,
+      ...(runtimeStages.length > 0 ? { runtimeStages } : {}),
       routeEvidence,
       remediation: remediationEvidence,
       regressions: evaluation.regressions,

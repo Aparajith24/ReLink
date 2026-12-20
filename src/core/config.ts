@@ -857,10 +857,6 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
     }
     if (raw.commands.env !== undefined) commands.env = raw.commands.env;
   }
-  if (!commands.test) {
-    // Adapter default is chosen deliberately at execution time and recorded as a limitation.
-  }
-
   const runtime = parseRawRuntime(raw.runtime);
   const runtimeSnapshot: RuntimeConfigSnapshot = {
     ...runtime,

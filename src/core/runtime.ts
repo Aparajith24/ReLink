@@ -416,6 +416,7 @@ export async function runRuntimeProbes(
   let error: string | undefined;
   try {
     const startStage = Date.now();
+    const readinessStage = Date.now();
     const readiness = await waitForReadiness(
       context,
       service,
@@ -427,11 +428,11 @@ export async function runRuntimeProbes(
     if (readiness.ready) {
       started = true;
       stages.push(makeStage("start", startStage, "PASS", undefined, service.recordId));
-      stages.push(makeStage("readiness", startStage, "PASS", undefined, service.recordId));
+      stages.push(makeStage("readiness", readinessStage, "PASS", undefined, service.recordId));
     } else {
       error = readiness.error ?? "service did not become ready";
       stages.push(makeStage("start", startStage, service.hasExited ? "FAIL" : "PASS", undefined, service.recordId));
-      stages.push(makeStage("readiness", startStage, "FAIL", error, service.recordId));
+      stages.push(makeStage("readiness", readinessStage, "FAIL", error, service.recordId));
     }
 
     const executions: ProbeExecution[] = [];

@@ -5,7 +5,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { sha256 } from "./core/artifacts.js";
 import { buildSafeEnv, type ExecResult, type ExecutionEnvironment } from "./core/executor.js";
-import type { RefName, SetupDiagnostic } from "./core/types.js";
+import type { RefName, RuntimeRefResult, SetupDiagnostic } from "./core/types.js";
 import {
   MavenDependencyAdapter,
   MavenNode,
@@ -31,17 +31,9 @@ import { CoverageReport, runJacoco } from "./jacoco.js";
 import { deriveRequestsFromTests } from "./request-derivation.js";
 import { detectLayout, findSurefireReports, moduleDirs } from "./project-layout.js";
 import { diffMavenPomDeclarations } from "./maven-pom-dependencies.js";
-import {
-  diffNodeDependencies,
-  installAndTest,
-  isNodeProject,
-  readPackageJson,
-} from "./node-adapter.js";
+import { diffNodeDependencies, installAndTest, isNodeProject } from "./node-adapter.js";
 
-
-function configTimeout(env?: ExecutionEnvironment): number {
-  return env?.mode === "docker" ? 10_000 : 10_000;
-}
+const PROBE_TIMEOUT_MS = 10_000;
 
 export interface GoldenValue {
   methodName: string;
@@ -97,8 +89,19 @@ export interface RefVerifyResult {
   generated: TestSummary | null;
   http: HttpCheckResult[];
   dependencyGraph: MavenNode[];
+  runtime?: RuntimeRefResult;
   diagnostics?: SetupDiagnostic[];
 }
+
+export interface JavaRuntimeRunnerInput {
+  refName: RefName;
+  projectDir: string;
+  commitSha: string;
+  gitRef: string;
+  probeRoutes: DiscoveredRoute[];
+}
+
+export type JavaRuntimeRunner = (input: JavaRuntimeRunnerInput) => Promise<RuntimeRefResult>;
 
 export interface BaselineProbe {
   buildOk: boolean;
@@ -204,7 +207,11 @@ export class JavaUpgradeVerificationEngine {
     private telemetry?: JavaEngineTelemetry,
     private executionEnv?: ExecutionEnvironment,
     private m2Repo?: string,
-    private setupCommand?: string[]
+    private setupCommand?: string[],
+    private runtimeRunner?: JavaRuntimeRunner,
+    private commandEnv?: Record<string, string>,
+    private configuredBuildCommand?: string[],
+    private configuredTestCommand?: string[]
   ) {
     this.adapter = new MavenDependencyAdapter({
       m2Repo: this.m2Repo,
@@ -266,6 +273,7 @@ export class JavaUpgradeVerificationEngine {
         timeoutMs: options.timeoutMs ?? 600_000,
         ref: options.ref,
         commitSha: options.commitSha,
+        env: this.commandEnv,
       });
       this.telemetry?.onCommand({
         label: options.label,
@@ -297,7 +305,7 @@ export class JavaUpgradeVerificationEngine {
     }
     const result = spawnSync(command, args, {
       cwd,
-      env: buildSafeEnv(),
+      env: buildSafeEnv(command === "git" || command === "jar" || command === "javap" ? {} : this.commandEnv),
       encoding: "utf8",
       timeout: options.timeoutMs ?? 600_000,
       maxBuffer: 64 * 1024 * 1024,
@@ -486,9 +494,42 @@ export class JavaUpgradeVerificationEngine {
     }
   }
 
+  private mavenCommand(projectDir: string): string {
+    const wrapperName = process.platform === "win32" ? "mvnw.cmd" : "mvnw";
+    let dir = path.resolve(projectDir);
+    for (let depth = 0; depth < 8; depth++) {
+      if (fs.existsSync(path.join(dir, wrapperName))) {
+        const relative = path
+          .relative(projectDir, path.join(dir, wrapperName))
+          .split(path.sep)
+          .join("/");
+        if (process.platform === "win32") return relative;
+        return relative.includes("/") ? relative : `./${relative}`;
+      }
+      if (fs.existsSync(path.join(dir, ".git"))) break;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return "mvn";
+  }
+
+  private runConfiguredCommand(
+    projectDir: string,
+    argv: string[],
+    label: string
+  ): boolean {
+    if (argv.length === 0) return true;
+    return this.runTool(argv[0], argv.slice(1), {
+      cwd: projectDir,
+      label,
+      timeoutMs: 600_000,
+    }).ok;
+  }
+
   private mvn(projectDir: string, args: string[]): boolean {
     const result = this.runTool(
-      "mvn",
+      this.mavenCommand(projectDir),
       ["-f", path.join(projectDir, "pom.xml"), ...args, "-q"],
       {
         cwd: projectDir,
@@ -517,6 +558,27 @@ export class JavaUpgradeVerificationEngine {
     mvnOk: boolean;
     reports: SurefireClassResult[];
   } {
+    if (this.configuredBuildCommand !== undefined || this.configuredTestCommand !== undefined) {
+      const buildOk =
+        this.configuredBuildCommand === undefined
+          ? true
+          : this.runConfiguredCommand(
+              projectDir,
+              this.configuredBuildCommand,
+              "mvn-configured-build"
+            );
+      if (!buildOk) return { buildOk: false, mvnOk: false, reports: [] };
+      if (this.configuredTestCommand !== undefined) {
+        const mvnOk = this.runConfiguredCommand(
+          projectDir,
+          this.configuredTestCommand,
+          "mvn-configured-test"
+        );
+        const reports = parseSurefire(projectDir);
+        return { buildOk: buildOk && (mvnOk || reports.length > 0), mvnOk, reports };
+      }
+    }
+
     const layout = detectLayout(projectDir);
     const scoped =
       layout.multiModule && this.modules && this.modules.length > 0
@@ -705,7 +767,7 @@ export class JavaUpgradeVerificationEngine {
               url: `${baseUrl}${route.path}`,
               headers: Object.keys(headers).length > 0 ? headers : undefined,
               body,
-              timeoutMs: configTimeout(this.executionEnv),
+              timeoutMs: PROBE_TIMEOUT_MS,
               service,
             });
             if (observed.status === null) throw new Error(observed.error ?? "probe failed");
@@ -842,7 +904,7 @@ export class JavaUpgradeVerificationEngine {
       }
 
       const httpProbe =
-        buildOk && analysis.mainClass && probeRoutes.length > 0
+        !this.runtimeRunner && buildOk && analysis.mainClass && probeRoutes.length > 0
           ? await this.bootAndProbe(
               projectDir,
               analysis.mainClass,
@@ -892,7 +954,7 @@ export class JavaUpgradeVerificationEngine {
       );
 
       const http =
-        buildOk && analysis.mainClass && probeRoutes.length > 0
+        !this.runtimeRunner && buildOk && analysis.mainClass && probeRoutes.length > 0
           ? (
               await this.bootAndProbe(
                 projectDir,
@@ -905,6 +967,24 @@ export class JavaUpgradeVerificationEngine {
             ).results
           : [];
 
+      const refName = this.refLabels.get(ref) ?? "baseline";
+      const runtime = this.runtimeRunner
+        ? buildOk
+          ? await this.runtimeRunner({
+              refName,
+              projectDir,
+              commitSha,
+              gitRef: ref,
+              probeRoutes,
+            })
+          : {
+              available: false,
+              started: false,
+              probes: [],
+              limitation: "runtime probes skipped because the Maven build failed",
+            }
+        : undefined;
+
       return {
         gitRef: ref,
         commitSha,
@@ -914,7 +994,8 @@ export class JavaUpgradeVerificationEngine {
           generatedResults.length > 0 ? summarize(generatedResults) : null,
         http,
         dependencyGraph: graph,
-        diagnostics: this.diagnosticsByRef.get(this.refLabels.get(ref) ?? "baseline") ?? [],
+        ...(runtime ? { runtime } : {}),
+        diagnostics: this.diagnosticsByRef.get(refName) ?? [],
       };
     });
   }

@@ -46,11 +46,6 @@ function tagValue(block: string, tag: string): string | null {
     .trim();
 }
 
-function stripTagBlocks(content: string, tag: string): string {
-  const regex = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?</${tag}>`, "gi");
-  return content.replace(regex, `\n<!--${tag}-->\n`);
-}
-
 function resolveProperty(version: string, properties: Map<string, string>): string {
   if (!version) return version;
   return version.replace(/\$\{([^}]+)\}/g, (_whole, name) => properties.get(name) ?? `\${${name}}`);

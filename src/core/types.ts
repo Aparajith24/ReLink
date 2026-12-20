@@ -413,6 +413,7 @@ export interface RunEvidence {
   tests: TestOutcome[];
   probes: ProbeExecution[];
   probeComparisons: ProbeComparison[];
+  runtimeStages?: Array<{ ref: RefName; stages: LifecycleStage[] }>;
   routeEvidence: RouteEvidence[];
   remediation: RemediationEvidence[];
   regressions: Regression[];

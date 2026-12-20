@@ -236,6 +236,21 @@ export function renderVerificationReport(evidence: RunEvidence): string {
   lines.push(`| Runtime probes | ${probeCells.join(" | ")} |`);
   lines.push("");
 
+  if (evidence.runtimeStages && evidence.runtimeStages.length > 0) {
+    lines.push("## 3b. Runtime lifecycle stages");
+    lines.push("");
+    lines.push("| Ref | Stage | Status | Duration | Message |");
+    lines.push("| :--- | :--- | :---: | ---: | :--- |");
+    for (const entry of evidence.runtimeStages) {
+      for (const stage of entry.stages) {
+        lines.push(
+          `| ${codeCell(entry.ref)} | ${codeCell(stage.name)} | ${codeCell(stage.status)} | ${stage.durationMs}ms | ${cell(stage.message ?? "—")} |`
+        );
+      }
+    }
+    lines.push("");
+  }
+
   lines.push("## 4. Dependency changes");
   lines.push("");
   if (evidence.dependencyChanges.length === 0) {
@@ -408,6 +423,7 @@ export function buildSummaryJson(evidence: RunEvidence): Record<string, unknown>
       kind: change.kind,
     })),
     routes: evidence.probeComparisons.length,
+    runtimeStages: evidence.runtimeStages ?? [],
     verifiableRoutes: evidence.probeComparisons.filter(
       (comparison) =>
         comparison.classification !== "unverified" && comparison.classification !== "unknown"
