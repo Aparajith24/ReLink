@@ -1,3 +1,4 @@
+import { classifyFailures } from "./classification.js";
 import type {
   CheckCoverage,
   CheckStatus,
@@ -10,6 +11,7 @@ import type {
   RefRun,
   Regression,
   RuntimeRefResult,
+  SetupDiagnostic,
   TestOutcome,
 } from "./types.js";
 
@@ -19,6 +21,7 @@ export interface PolicyInput {
   candidate: RefRun;
   remediated?: RefRun;
   limitations: string[];
+  diagnostics?: SetupDiagnostic[];
 }
 
 export interface PolicyEvaluation {
@@ -661,12 +664,22 @@ export function evaluatePolicy(input: PolicyInput): PolicyEvaluation {
     reasons.push("runtime probes were configured/derived by the adapter; see probe list");
   }
 
+  const classifications = classifyFailures({
+    baseline,
+    candidate,
+    remediated,
+    regressions: uniqueRegressions,
+    preExistingFailures: Array.from(new Set(coverageResult.preExisting)),
+    diagnostics: input.diagnostics,
+    config,
+  });
   const policy: PolicyDecisionRecord = {
     decision,
     reasons: Array.from(new Set(reasons)),
     coverage: coverageResult.coverage,
     regressions: uniqueRegressions,
     preExistingFailures: Array.from(new Set(coverageResult.preExisting)),
+    classifications,
   };
 
   return {

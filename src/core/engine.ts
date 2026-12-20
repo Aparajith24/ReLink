@@ -20,6 +20,7 @@ import {
 } from "./git.js";
 import { RunStateMachine } from "./lifecycle.js";
 import { evaluatePolicy } from "./policy.js";
+import { buildVerificationPlan } from "./plan.js";
 import { buildSummaryJson, renderVerificationReport } from "./report.js";
 import type {
   CheckOutcome,
@@ -32,7 +33,9 @@ import type {
   RunEvidence,
   RunMode,
   RunState,
+  SetupDiagnostic,
   StateTransition,
+  VerificationPlan,
   VerificationResult,
 } from "./types.js";
 import { NodeAdapter } from "../adapters/node.js";
@@ -227,8 +230,16 @@ export async function runVerification(
   const hostEnv = options.hostEnv ?? process.env;
   const referencedSecrets = Array.from(
     new Set([
+      ...Object.values(config.commands.env ?? {}).flatMap((value) =>
+        Array.from(value.matchAll(/\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g), (m) => m[1])
+      ),
       ...Object.values(config.runtime.env).flatMap((value) =>
         Array.from(value.matchAll(/\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g), (m) => m[1])
+      ),
+      ...(config.runtime.dependencies ?? []).flatMap((dep) =>
+        Object.values(dep.env ?? {}).flatMap((value) =>
+          Array.from(value.matchAll(/\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g), (m) => m[1])
+        )
       ),
       ...config.probes.flatMap((probe) => [
         ...Object.values(probe.headers ?? {}).flatMap((value) =>
@@ -258,6 +269,8 @@ export async function runVerification(
       : LOCAL_LIMITATION;
   const limitations = new Set<string>([baseLimitation]);
   const worktrees: WorktreeHandle[] = [];
+  const collectedDiagnostics: SetupDiagnostic[] = [];
+  let verificationPlan: VerificationPlan | undefined;
   let baselineRun: RefRun | undefined;
   let candidateRun: RefRun | undefined;
   let remediatedRun: RefRun | undefined;
@@ -283,6 +296,13 @@ export async function runVerification(
       : undefined;
 
     stateMachine.transition("preparing");
+    verificationPlan = buildVerificationPlan(config);
+    const preflight = (await env.preflight?.()) ?? [];
+    collectedDiagnostics.push(...preflight);
+    const fatalPreflight = preflight.find((diagnostic) => diagnostic.severity === "error");
+    if (fatalPreflight) {
+      throw new Error(`environment preflight failed: ${fatalPreflight.message}`);
+    }
 
     const configuredProjectDir = path.join(config.repo, config.project);
     const useGradle =
@@ -306,6 +326,7 @@ export async function runVerification(
       routeEvidence = output.routeEvidence;
       adapterCommands = output.commands;
       remediationEvidence = output.remediation;
+      collectedDiagnostics.push(...output.diagnostics);
       probeSpecsForConfig = output.probeSpecs.length > 0 ? output.probeSpecs : config.probes;
       for (const limitation of output.limitations) limitations.add(limitation);
       stateMachine.transition("analyzing");
@@ -326,6 +347,7 @@ export async function runVerification(
         config.project
       );
       worktrees.push(baselineWt);
+      collectedDiagnostics.push(...baselineWt.setupDiagnostics);
       env.registerWorkspace(baselineWt.worktreeDir);
       const candidateWt = await createWorktree(
         gitEnv,
@@ -336,6 +358,7 @@ export async function runVerification(
         config.project
       );
       worktrees.push(candidateWt);
+      collectedDiagnostics.push(...candidateWt.setupDiagnostics);
       env.registerWorkspace(candidateWt.worktreeDir);
       const remediatedWt = config.remediated && remediatedCommit
         ? await createWorktree(
@@ -349,6 +372,7 @@ export async function runVerification(
         : undefined;
       if (remediatedWt) {
         worktrees.push(remediatedWt);
+        collectedDiagnostics.push(...remediatedWt.setupDiagnostics);
         env.registerWorkspace(remediatedWt.worktreeDir);
       }
 
@@ -403,6 +427,26 @@ export async function runVerification(
       Array.from(limitations),
       [baselineRun, candidateRun, remediatedRun]
     );
+    const allDiagnostics = [
+      ...collectedDiagnostics,
+      ...(baselineRun.setupDiagnostics ?? []),
+      ...(candidateRun.setupDiagnostics ?? []),
+      ...(remediatedRun?.setupDiagnostics ?? []),
+    ].filter((diagnostic, index, list) => {
+      const key = `${diagnostic.code}|${diagnostic.ref ?? ""}|${diagnostic.message}`;
+      return list.findIndex((entry) => `${entry.code}|${entry.ref ?? ""}|${entry.message}` === key) === index;
+    });
+
+    if (verificationPlan) {
+      for (const blocker of verificationPlan.blockers) {
+        allDiagnostics.push({
+          code: "PLAN_BLOCKER",
+          stage: "plan",
+          severity: "warning",
+          message: blocker,
+        });
+      }
+    }
 
     const evaluation = evaluatePolicy({
       config,
@@ -410,6 +454,7 @@ export async function runVerification(
       candidate: candidateRun,
       remediated: remediatedRun,
       limitations: provisionalLimitations,
+      diagnostics: allDiagnostics,
     });
 
     const allCommands = [
@@ -446,6 +491,8 @@ export async function runVerification(
       ecosystem: config.ecosystem,
       ...(config.serviceName ? { serviceName: config.serviceName } : {}),
       stateHistory: stateMachine.transitions,
+      ...(verificationPlan ? { plan: verificationPlan } : {}),
+      diagnostics: allDiagnostics,
       repository: {
         root: config.repo,
         projectSubpath: config.project,
@@ -551,6 +598,8 @@ export async function runVerification(
         createdAt: new Date().toISOString(),
         error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
         stateHistory: stateMachine.transitions,
+        ...(verificationPlan ? { plan: verificationPlan } : {}),
+        diagnostics: collectedDiagnostics,
         commands: [
           ...gitEnv.getCommands(),
           ...(gitEnv === env ? [] : env.getCommands()),

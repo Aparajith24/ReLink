@@ -106,7 +106,9 @@ export function renderVerificationReport(evidence: RunEvidence): string {
   lines.push(`- **Project subpath:** \`${repository.projectSubpath}\``);
   lines.push(`- **Config SHA-256:** \`${evidence.config.configSha256}\``);
   lines.push(`- **Config sources:** ${evidence.config.configSources.map((s) => `\`${cell(s)}\``).join(", ")}`);
-  lines.push(`- **Executor:** local process runner (no container sandbox)`);
+  lines.push(
+    `- **Executor:** ${evidence.environment.executor} (${evidence.environment.executor === "docker" ? `sandbox image ${evidence.environment.image ?? "unknown"}, network=${evidence.environment.network ?? "unknown"}` : "local process runner, no container sandbox"})`
+  );
   lines.push("");
 
   lines.push("## 1. Verification decision and coverage");
@@ -132,6 +134,31 @@ export function renderVerificationReport(evidence: RunEvidence): string {
   }
   lines.push("");
 
+  if (evidence.plan) {
+    const plan = evidence.plan;
+    lines.push("## 1b. Verification plan (preflight)");
+    lines.push("");
+    lines.push(`- Projects: ${plan.projects.length > 0 ? plan.projects.map((project) => `\`${cell(project.path)}\``).join(", ") : "—"}`);
+    lines.push(`- Dependency files: ${plan.dependencyFiles.length > 0 ? plan.dependencyFiles.map((file) => `\`${cell(file)}\``).join(", ") : "—"}`);
+    lines.push(`- Declared dependencies discovered: ${plan.dependencies.length}`);
+    lines.push(`- Resolved build: ${codeCell(plan.commands.resolvedBuild)}`);
+    lines.push(`- Resolved test: ${codeCell(plan.commands.resolvedTest)}`);
+    lines.push(`- Runtime command: ${plan.services.runtimeCommand ? codeCell(plan.services.runtimeCommand.join(" ")) : "—"}`);
+    lines.push(`- Health/readiness: ${cell(plan.services.readiness.type === "http" ? `HTTP ${plan.services.readiness.path ?? "/"}${plan.services.readiness.expectedStatus ? ` (${plan.services.readiness.expectedStatus})` : ""}` : "TCP")}`);
+    if (plan.services.runtimeDependencies.length > 0) {
+      lines.push(`- Runtime dependencies: ${plan.services.runtimeDependencies.map((dep) => `\`${cell(dep.name)}\``).join(", ")}`);
+    }
+    lines.push(`- Available probes: ${plan.availableProbes.length}`);
+    lines.push(`- Expected coverage: ${plan.expectedCoverage.length > 0 ? plan.expectedCoverage.map((item) => `\`${item}\``).join(", ") : "none"}`);
+    if (plan.missingConfiguration.length > 0) {
+      for (const missing of plan.missingConfiguration) lines.push(`- Missing configuration: ${cell(missing)}`);
+    }
+    if (plan.blockers.length > 0) {
+      for (const blocker of plan.blockers) lines.push(`- Plan blocker: **${cell(blocker)}**`);
+    }
+    lines.push("");
+  }
+
   lines.push("## 2. Regression evidence");
   lines.push("");
   if (evidence.regressions.length === 0) {
@@ -150,6 +177,22 @@ export function renderVerificationReport(evidence: RunEvidence): string {
     lines.push("### Pre-existing failures / non-candidate issues");
     lines.push("");
     for (const failure of evidence.preExistingFailures) lines.push(`- ${cell(failure)}`);
+    lines.push("");
+  }
+
+  const classifications = policy.classifications ?? [];
+  if (classifications.length > 0) {
+    lines.push("### Failure and environment classifications");
+    lines.push("");
+    lines.push("| Category | Check | Ref | Message |");
+    lines.push("| :--- | :--- | :--- | :--- |");
+    const seenClass = new Set<string>();
+    for (const item of classifications) {
+      const key = `${item.category}|${item.check}|${item.ref ?? ""}|${item.message}`;
+      if (seenClass.has(key)) continue;
+      seenClass.add(key);
+      lines.push(`| ${codeCell(item.category)} | ${codeCell(item.check)} | ${codeCell(item.ref ?? "—")} | ${cell(item.message)} |`);
+    }
     lines.push("");
   }
 
@@ -213,16 +256,17 @@ export function renderVerificationReport(evidence: RunEvidence): string {
   if (probeComparisons.length === 0) {
     lines.push("- No runtime probes were executed. This is marked as unverified coverage, not a pass.");
   } else {
-    lines.push("| Probe | Endpoint | Baseline | Candidate | Remediated | Classification | Reasons |");
-    lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
+    lines.push("| Probe | Endpoint | Baseline | Candidate | Remediated | Classification | Timing (base/cand) | Reasons |");
+    lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
     for (const comparison of probeComparisons) {
+      const timing = `${comparison.baseline?.durationMs ?? "—"}ms / ${comparison.candidate?.durationMs ?? "—"}ms`;
       lines.push(
         `| ${codeCell(comparison.probe.name)} | ${codeCell(
           `${comparison.probe.method} ${comparison.probe.path}`
         )} | ${probeCell(comparison, "baseline")} | ${probeCell(comparison, "candidate")} | ${probeCell(
           comparison,
           "remediated"
-        )} | ${codeCell(comparison.classification)} | ${cell(comparison.reasons.join("; "))} |`
+        )} | ${codeCell(comparison.classification)} | ${cell(timing)} | ${cell(comparison.reasons.join("; "))} |`
       );
     }
   }
@@ -265,6 +309,12 @@ export function renderVerificationReport(evidence: RunEvidence): string {
   lines.push(`## ${sectionNumber}. Limitations and evidence provenance`);
   lines.push("");
   lines.push(`- **Sandbox:** ${cell(evidence.environment.sandboxNote)}`);
+  const diagnostics = evidence.diagnostics ?? [];
+  if (diagnostics.length > 0) {
+    for (const diagnostic of diagnostics) {
+      lines.push(`- **${cell(diagnostic.code)}** (${cell(diagnostic.severity)}, ${cell(diagnostic.stage)}${diagnostic.ref ? `, ${cell(diagnostic.ref)}` : ""}): ${cell(diagnostic.message)}`);
+    }
+  }
   if (evidence.limitations.length === 0) {
     lines.push("- No additional adapter limitations were recorded.");
   } else {
@@ -367,6 +417,18 @@ export function buildSummaryJson(evidence: RunEvidence): Record<string, unknown>
     candidate: ref("candidate"),
     remediated: evidence.repository.remediatedCommit ? ref("remediated") : null,
     coverage: evidence.policy.coverage,
+    classifications: evidence.policy.classifications ?? [],
+    diagnostics: evidence.diagnostics ?? [],
+    plan: evidence.plan
+      ? {
+          projects: evidence.plan.projects.map((project) => project.path),
+          dependencyFiles: evidence.plan.dependencyFiles,
+          expectedCoverage: evidence.plan.expectedCoverage,
+          missingConfiguration: evidence.plan.missingConfiguration,
+          blockers: evidence.plan.blockers,
+          availableProbes: evidence.plan.availableProbes.length,
+        }
+      : null,
     limitations: evidence.limitations,
     toolVersions: evidence.environment.toolVersions,
     artifacts: evidence.artifacts,
