@@ -1,11 +1,20 @@
 import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { sha256 } from "./artifacts.js";
+import {
+  assertionDescriptions,
+  evaluateProbeAssertions,
+  normalizeResponseBody,
+  summarizeLatency,
+} from "./assertions.js";
+import { prioritizeProbes } from "./history.js";
 import { Redactor, resolveSecretTemplates } from "./redaction.js";
 import type {
   AdapterContext,
   LifecycleStage,
+  ProbeAssertionResult,
   ProbeExecution,
+  ProbeSample,
   ProbeSpec,
   ReadinessConfig,
   RuntimeDependencyConfig,
@@ -84,25 +93,34 @@ function failedProbeExecutions(
       ...(probe.body !== undefined ? { bodyBytes: Buffer.byteLength(probe.body) } : {}),
     },
     expectedStatus: probe.expectedStatus,
-    assertions: probeAssertions(probe, false),
+    assertions: assertionDescriptions(probe, false),
   }));
 }
 
-function probeAssertions(probe: ProbeSpec, bodyCompared: boolean): string[] {
-  const assertions: string[] = [];
-  assertions.push(
-    probe.expectedStatus !== undefined
-      ? `HTTP status equals ${probe.expectedStatus}`
-      : "HTTP status < 400"
-  );
-  if (probe.compareBody) {
-    assertions.push(
-      bodyCompared
-        ? "response body SHA-256 matches baseline"
-        : "response body SHA-256 comparison enabled"
+function redactValue(value: unknown, redactor: Redactor): unknown {
+  if (typeof value === "string") return redactor.redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, redactor));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+        redactor.redact(key),
+        redactValue(item, redactor),
+      ])
     );
   }
-  return assertions;
+  return value;
+}
+
+function redactAssertionResults(
+  results: ProbeAssertionResult[],
+  redactor: Redactor
+): ProbeAssertionResult[] {
+  return results.map((result) => ({
+    ...result,
+    message: redactor.redact(result.message),
+    ...(result.expected !== undefined ? { expected: redactValue(result.expected, redactor) } : {}),
+    ...(result.actual !== undefined ? { actual: redactValue(result.actual, redactor) } : {}),
+  }));
 }
 
 export interface RuntimeRunOptions {
@@ -260,7 +278,7 @@ export async function runRuntimeProbes(
   options: RuntimeRunOptions
 ): Promise<RuntimeRefResult> {
   const { config, env, projectDir, refName, commitSha } = context;
-  const probes = options.probes;
+  const probes = context.history ? prioritizeProbes(options.probes, context.history) : options.probes;
   const stages: LifecycleStage[] = [];
   if (probes.length === 0) {
     return {
@@ -455,39 +473,120 @@ export async function runRuntimeProbes(
     const probesStarted = Date.now();
     for (const [index, originalProbe] of probes.entries()) {
       const probe = resolvedProbes[index];
-      const observed = await env.httpRequest({
-        method: probe.method,
-        url: `${baseUrl}${probe.path}`,
-        headers: probe.headers,
-        body: probe.body,
-        timeoutMs: config.runtime.probeTimeoutMs,
-        service,
-      });
-      let status: ProbeExecution["status"];
-      let failureReason: string | undefined;
-      if (observed.status === null) {
-        status = "UNKNOWN";
-        failureReason = observed.error ?? "no HTTP response";
-      } else if (probe.expectedStatus !== undefined) {
-        status = observed.status === probe.expectedStatus ? "PASS" : "FAIL";
-        if (status === "FAIL") failureReason = `expected HTTP ${probe.expectedStatus}, received HTTP ${observed.status}`;
-      } else {
-        status = observed.status < 400 ? "PASS" : "FAIL";
-        if (status === "FAIL") failureReason = `HTTP ${observed.status} is an error status`;
+      const repeat = probe.repeat ?? 1;
+      const samples: ProbeSample[] = [];
+      const latencySamples: number[] = [];
+      let selectedResults: ProbeAssertionResult[] = [];
+      let firstError: string | undefined;
+      let timedOut = false;
+
+      for (let attempt = 1; attempt <= repeat; attempt++) {
+        const observed = await env.httpRequest({
+          method: probe.method,
+          url: `${baseUrl}${probe.path}`,
+          headers: probe.headers,
+          body: probe.body,
+          timeoutMs: config.runtime.probeTimeoutMs,
+          service,
+        });
+        const error = observed.error ? redactor.redact(observed.error) : undefined;
+        if (error && !firstError) firstError = error;
+        if (observed.error && /timeout|aborted|timed out/i.test(observed.error)) timedOut = true;
+        const normalizedBody =
+          observed.status === null ? "" : normalizeResponseBody(observed.body, probe.normalize);
+        const bodySha256 = observed.status === null ? null : sha256(observed.body);
+        const normalizedBodySha256 =
+          observed.status === null
+            ? null
+            : probe.normalize
+              ? sha256(normalizedBody)
+              : undefined;
+        let sampleStatus: ProbeExecution["status"] = "UNKNOWN";
+        let sampleFailure: string | undefined;
+        let sampleResults: ProbeAssertionResult[] = [];
+        if (observed.status === null) {
+          sampleFailure = error ?? "no HTTP response";
+        } else {
+          const evaluated = evaluateProbeAssertions(probe, observed.status, observed.body);
+          sampleResults = redactAssertionResults(evaluated.results, redactor);
+          sampleStatus = evaluated.passed ? "PASS" : "FAIL";
+          sampleFailure = evaluated.failureReason ? redactor.redact(evaluated.failureReason) : undefined;
+          if (selectedResults.length === 0 || sampleStatus === "FAIL") {
+            selectedResults = sampleResults;
+          }
+        }
+        samples.push({
+          attempt,
+          httpStatus: observed.status,
+          status: sampleStatus,
+          durationMs: observed.durationMs,
+          bodySha256,
+          ...(normalizedBodySha256 !== undefined ? { normalizedBodySha256 } : {}),
+          bodyBytes: Buffer.byteLength(observed.body),
+          ...(sampleFailure ? { failureReason: sampleFailure } : {}),
+          ...(error ? { error } : {}),
+        });
+        latencySamples.push(observed.durationMs);
       }
+
+      const latency = summarizeLatency(latencySamples);
+      const sampleStatuses = samples.map((sample) => sample.status);
+      let status: ProbeExecution["status"];
+      if (sampleStatuses.every((sampleStatus) => sampleStatus === "PASS")) {
+        status = "PASS";
+      } else if (sampleStatuses.some((sampleStatus) => sampleStatus === "FAIL")) {
+        status = "FAIL";
+      } else {
+        status = "UNKNOWN";
+      }
+      let failureReason: string | undefined;
+      if (status !== "PASS") {
+        const failing =
+          samples.find((sample) => sample.status === status) ??
+          samples.find((sample) => sample.status !== "PASS");
+        failureReason = failing
+          ? `attempt ${failing.attempt}/${repeat}: ${failing.failureReason ?? failing.error ?? "probe failed"}`
+          : "probe failed";
+      }
+      if (status === "PASS" && samples.length > 1) {
+        const statuses = new Set(samples.map((sample) => sample.httpStatus));
+        if (statuses.size > 1) {
+          status = "FAIL";
+          failureReason = `HTTP status varied across repeated attempts: ${Array.from(statuses)
+            .map(String)
+            .join(", ")}`;
+        } else if (probe.compareBody) {
+          const hashes = new Set(
+            samples.map((sample) => sample.normalizedBodySha256 ?? sample.bodySha256)
+          );
+          if (hashes.size > 1) {
+            status = "FAIL";
+            failureReason = "response body varied across repeated attempts with compareBody enabled";
+          }
+        }
+      }
+      const firstSample = samples[0];
       const redactedHeaders = probe.headers
-        ? Object.fromEntries(Object.entries(probe.headers).map(([key, value]) => [key, redactor.redact(value)]))
+        ? Object.fromEntries(
+            Object.entries(probe.headers).map(([key, value]) => [key, redactor.redact(value)])
+          )
         : undefined;
       executions.push({
         probe: originalProbe,
         ref: refName,
         commitSha,
         status,
-        httpStatus: observed.status,
-        bodySha256: observed.status === null ? null : sha256(observed.body),
-        bodyBytes: Buffer.byteLength(observed.body),
-        durationMs: observed.durationMs,
-        error: observed.error ? redactor.redact(observed.error) : undefined,
+        httpStatus: firstSample?.httpStatus ?? null,
+        bodySha256: firstSample?.bodySha256 ?? null,
+        ...(firstSample?.normalizedBodySha256 !== undefined
+          ? { normalizedBodySha256: firstSample.normalizedBodySha256 }
+          : {}),
+        bodyBytes: firstSample?.bodyBytes ?? 0,
+        durationMs: latency.medianMs,
+        latency,
+        ...(samples.length > 1 ? { samples } : {}),
+        ...(selectedResults.length > 0 ? { assertionResults: selectedResults } : {}),
+        error: firstError,
         failureReason,
         commandId: service.recordId,
         request: {
@@ -497,8 +596,8 @@ export async function runRuntimeProbes(
           ...(probe.body !== undefined ? { bodyBytes: Buffer.byteLength(probe.body) } : {}),
         },
         expectedStatus: probe.expectedStatus,
-        assertions: probeAssertions(probe, false),
-        timedOut: observed.error ? /timeout|aborted|timed out/i.test(observed.error) : false,
+        assertions: assertionDescriptions(probe, false),
+        timedOut,
       });
     }
     stages.push(makeStage("probes", probesStarted, "PASS", undefined, service.recordId));

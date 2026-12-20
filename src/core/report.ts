@@ -285,6 +285,27 @@ export function renderVerificationReport(evidence: RunEvidence): string {
       );
     }
   }
+  const assertionRows = evidence.probes.flatMap((execution) =>
+    (execution.assertionResults ?? []).map((result) => ({ execution, result }))
+  );
+  if (assertionRows.length > 0) {
+    lines.push("### Probe assertion details");
+    lines.push("");
+    lines.push("| Ref | Probe | Assertion | Result | Detail |");
+    lines.push("| :--- | :--- | :--- | :---: | :--- |");
+    for (const { execution, result } of assertionRows) {
+      const assertion =
+        result.type === "json-path"
+          ? `json-path ${result.path ?? ""}`
+          : "status";
+      lines.push(
+        `| ${codeCell(execution.ref)} | ${codeCell(execution.probe.name)} | ${codeCell(assertion)} | ${statusText(
+          result.passed ? "PASS" : "FAIL"
+        )} | ${cell(result.message)} |`
+      );
+    }
+    lines.push("");
+  }
   lines.push("");
 
   let sectionNumber = 5;
@@ -316,6 +337,53 @@ export function renderVerificationReport(evidence: RunEvidence): string {
           attempt.buildOk ? "ok" : "failed"
         } | ${attempt.testsFailed} | ${attempt.failedProbes} | ${attempt.verified ? "yes" : "no"} |`
       );
+    }
+    lines.push("");
+  }
+
+  if (evidence.history) {
+    const history = evidence.history;
+    sectionNumber += 1;
+    lines.push(`## ${sectionNumber}. Historical verification context`);
+    lines.push("");
+    lines.push(`- Prior evidence runs loaded: ${history.priorRuns}`);
+    if (history.sourceDir) lines.push(`- History directory: \`${cell(history.sourceDir)}\``);
+    if (history.graph) {
+      lines.push(
+        `- Prior evidence graph: ${history.graph.entities.length} entities, ${history.graph.relations.length} relations`
+      );
+    }
+    const riskyProbes = history.probes.filter(
+      (probe) => probe.regressions > 0 || probe.failures > 0
+    );
+    if (riskyProbes.length > 0) {
+      lines.push("");
+      lines.push("| Probe | Executions | Regressions | Failures | Last decision |");
+      lines.push("| :--- | ---: | ---: | ---: | :--- |");
+      for (const probe of riskyProbes.slice(0, 15)) {
+        lines.push(
+          `| ${codeCell(probe.key)} | ${probe.executions} | ${probe.regressions} | ${probe.failures} | ${cell(
+            probe.lastDecision ?? "—"
+          )} |`
+        );
+      }
+    }
+    if (history.regressions.length > 0) {
+      lines.push("");
+      lines.push("- Historical regression records:");
+      for (const regression of history.regressions.slice(0, 15)) {
+        lines.push(
+          `  - ${codeCell(regression.key)} — ${regression.count} occurrence(s): ${cell(regression.lastMessage)}`
+        );
+      }
+    }
+    if (history.recommendations.length > 0) {
+      lines.push("");
+      lines.push("### History-informed recommendations");
+      lines.push("");
+      for (const recommendation of history.recommendations) {
+        lines.push(`- ${cell(recommendation)}`);
+      }
     }
     lines.push("");
   }
@@ -454,5 +522,17 @@ export function buildSummaryJson(evidence: RunEvidence): Record<string, unknown>
       entities: evidence.behaviorGraph.entities.length,
       relations: evidence.behaviorGraph.relations.length,
     },
+    history: evidence.history
+      ? {
+          schemaVersion: evidence.history.schemaVersion,
+          priorRuns: evidence.history.priorRuns,
+          probeHistory: evidence.history.probes.slice(0, 20),
+          regressionHistory: evidence.history.regressions.slice(0, 20),
+          dependencyHistory: evidence.history.dependencies.slice(0, 20),
+          recommendations: evidence.history.recommendations,
+          graphEntities: evidence.history.graph?.entities.length ?? 0,
+          graphRelations: evidence.history.graph?.relations.length ?? 0,
+        }
+      : null,
   };
 }

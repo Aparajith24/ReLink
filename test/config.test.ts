@@ -135,6 +135,61 @@ describe("explicit configuration validation", () => {
     }
   });
 
+  test("validates semantic assertions, normalization, repeat and latency limits", () => {
+    const root = fixture();
+    const valid = writeConfig(path.join(root, "semantic.json"), baseConfig({
+      historyDir: "history",
+      probes: [
+        {
+          name: "account",
+          method: "GET",
+          path: "/api/account",
+          compareBody: true,
+          repeat: 3,
+          maxLatencyDeltaMs: 250,
+          normalize: {
+            jsonPaths: ["$.requestId"],
+            regex: [{ pattern: "generated-[0-9]+", replacement: "generated-X", flags: "i" }],
+          },
+          assertions: [
+            { type: "status", equals: 200 },
+            { type: "json-path", path: "$.status", equals: "ACTIVE" },
+            { type: "json-path", path: "$.balance", valueType: "number" },
+            { type: "json-path", path: "$['meta-data'].requestId", exists: true },
+          ],
+        },
+      ],
+    }));
+    const config = loadConfig({ cli: { configPath: valid } });
+    expect(config.probes[0].assertions).toHaveLength(4);
+    expect(config.probes[0].repeat).toBe(3);
+    expect(config.probes[0].normalize?.jsonPaths).toEqual(["$.requestId"]);
+    expect(config.probes[0].maxLatencyDeltaMs).toBe(250);
+    expect(config.historyDir).toBe(path.join(root, "history"));
+
+    const invalidCases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ assertions: [{ type: "status", equals: 999 }] }, /equals must be an HTTP status integer/],
+      [{ assertions: [{ type: "status", equals: 200, extra: true }] }, /unknown probes\[0\]\.assertions\[0\] field/],
+      [{ assertions: [{ type: "json-path", path: "status", equals: "ACTIVE" }] }, /path is invalid/],
+      [{ assertions: [{ type: "json-path", path: "$.status" }] }, /requires one of equals/],
+      [{ assertions: [{ type: "json-path", path: "$.status", valueType: "date" }] }, /valueType must be one of/],
+      [{ repeat: 0 }, /repeat must be an integer between 1 and 20/],
+      [{ repeat: 21 }, /repeat must be an integer between 1 and 20/],
+      [{ maxLatencyDeltaMs: -1 }, /maxLatencyDeltaMs must be between 0 and 600000/],
+      [{ normalize: { jsonPaths: ["$.__proto__.x"] } }, /jsonPaths\[0\] is invalid/],
+      [{ normalize: { regex: [{ pattern: "[", replacement: "" }] } }, /not a valid regular expression/],
+      [{ normalize: { regex: [{ pattern: "x", flags: "g" }] } }, /flags may contain only/],
+      [{ normalize: { extra: true } }, /unknown probes\[0\]\.normalize field/],
+    ];
+    for (const [index, [probeOverride, pattern]] of invalidCases.entries()) {
+      const configPath = writeConfig(
+        path.join(root, `bad-semantic-${index}.json`),
+        baseConfig({ probes: [{ name: "bad", method: "GET", path: "/bad", ...probeOverride }] })
+      );
+      expect(() => loadConfig({ cli: { configPath } })).toThrow(pattern);
+    }
+  });
+
   test("rejects missing config version and malformed JSON with clear errors", () => {
     const root = fixture();
     const noVersion = { ...baseConfig() } as Record<string, unknown>;

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { sha256 } from "./artifacts.js";
+import { parseJsonPath } from "./assertions.js";
 import {
   isForbiddenEnvKey,
   validateCommandArgv,
@@ -16,8 +17,12 @@ import type {
   HttpMethod,
   JavaConfigSnapshot,
   NodeConfigSnapshot,
+  AssertionValueType,
   NormalizedConfig,
   OutputsConfigSnapshot,
+  ProbeAssertion,
+  ProbeNormalize,
+  ProbeNormalizeRegex,
   ProbeSpec,
   PythonConfigSnapshot,
   ReadinessConfig,
@@ -54,7 +59,13 @@ export interface CliOptions {
   failOnUnverified?: boolean;
   executor?: ExecutorMode;
   network?: DockerNetworkMode;
+  historyDir?: string;
   demo?: boolean;
+  discover?: boolean;
+  autoConfig?: boolean;
+  configOut?: string;
+  ignoreDiscoveryBlockers?: boolean;
+  smoke?: boolean;
   help?: boolean;
 }
 
@@ -74,6 +85,8 @@ const VALUE_FLAGS: Record<string, keyof CliOptions> = {
   "--test-filter": "testFilter",
   "--executor": "executor",
   "--network": "network",
+  "--history-dir": "historyDir",
+  "--config-out": "configOut",
 };
 
 const BOOLEAN_FLAGS: Record<string, keyof CliOptions> = {
@@ -82,6 +95,10 @@ const BOOLEAN_FLAGS: Record<string, keyof CliOptions> = {
   "--fail-on-regression": "failOnRegression",
   "--fail-on-unverified": "failOnUnverified",
   "--demo": "demo",
+  "--discover": "discover",
+  "--auto-config": "autoConfig",
+  "--ignore-discovery-blockers": "ignoreDiscoveryBlockers",
+  "--smoke": "smoke",
   "--help": "help",
   "-h": "help",
 };
@@ -207,6 +224,145 @@ function validateEnv(value: unknown, field: string): Record<string, string> {
 }
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] as const;
+const ASSERTION_VALUE_TYPES: AssertionValueType[] = [
+  "string",
+  "number",
+  "boolean",
+  "object",
+  "array",
+  "null",
+];
+
+function validateJsonValue(value: unknown, field: string, depth = 0): void {
+  if (depth > 20) fail(`${field} is nested too deeply`);
+  if (value === null || typeof value === "string" || typeof value === "boolean") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) fail(`${field} must be a finite JSON number`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) validateJsonValue(item, `${field}[${index}]`, depth + 1);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (item !== undefined) validateJsonValue(item, `${field}.${key}`, depth + 1);
+    }
+    return;
+  }
+  fail(`${field} must be a JSON-compatible value`);
+}
+
+function validateAssertion(value: unknown, field: string): ProbeAssertion {
+  const item = expectObject(value, field);
+  const type = expectString(item.type, `${field}.type`);
+  if (type === "status") {
+    rejectUnknownKeys(item, ["type", "equals"], field);
+    if (
+      typeof item.equals !== "number" ||
+      !Number.isInteger(item.equals) ||
+      item.equals < 100 ||
+      item.equals > 599
+    ) {
+      fail(`${field}.equals must be an HTTP status integer`);
+    }
+    return { type: "status", equals: item.equals };
+  }
+  if (type === "json-path") {
+    rejectUnknownKeys(item, ["type", "path", "equals", "notEquals", "valueType", "exists"], field);
+    const pathValue = expectString(item.path, `${field}.path`);
+    try {
+      parseJsonPath(pathValue);
+    } catch (err) {
+      fail(`${field}.path is invalid: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (
+      item.equals === undefined &&
+      item.notEquals === undefined &&
+      item.valueType === undefined &&
+      item.exists === undefined
+    ) {
+      fail(`${field} requires one of equals, notEquals, valueType or exists`);
+    }
+    if (item.equals !== undefined) validateJsonValue(item.equals, `${field}.equals`);
+    if (item.notEquals !== undefined) validateJsonValue(item.notEquals, `${field}.notEquals`);
+    if (item.valueType !== undefined) {
+      if (
+        typeof item.valueType !== "string" ||
+        !(ASSERTION_VALUE_TYPES as string[]).includes(item.valueType)
+      ) {
+        fail(`${field}.valueType must be one of ${ASSERTION_VALUE_TYPES.join(", ")}`);
+      }
+    }
+    if (item.exists !== undefined) expectBoolean(item.exists, `${field}.exists`);
+    return {
+      type: "json-path",
+      path: pathValue,
+      ...(item.equals !== undefined ? { equals: item.equals } : {}),
+      ...(item.notEquals !== undefined ? { notEquals: item.notEquals } : {}),
+      ...(item.valueType !== undefined ? { valueType: item.valueType as AssertionValueType } : {}),
+      ...(item.exists !== undefined ? { exists: item.exists as boolean } : {}),
+    };
+  }
+  fail(`${field}.type must be status or json-path`);
+}
+
+function validateAssertions(value: unknown, field: string): ProbeAssertion[] {
+  if (!Array.isArray(value)) fail(`${field} must be an array`);
+  if (value.length > 50) fail(`${field} supports at most 50 assertions`);
+  return value.map((item, index) => validateAssertion(item, `${field}[${index}]`));
+}
+
+function validateProbeNormalize(value: unknown, field: string): ProbeNormalize {
+  const item = expectObject(value, field);
+  rejectUnknownKeys(item, ["jsonPaths", "regex"], field);
+  const normalize: ProbeNormalize = {};
+  if (item.jsonPaths !== undefined) {
+    if (!Array.isArray(item.jsonPaths)) fail(`${field}.jsonPaths must be an array`);
+    if (item.jsonPaths.length > 50) fail(`${field}.jsonPaths supports at most 50 paths`);
+    normalize.jsonPaths = item.jsonPaths.map((rawPath, index) => {
+      const pathValue = expectString(rawPath, `${field}.jsonPaths[${index}]`);
+      try {
+        parseJsonPath(pathValue);
+      } catch (err) {
+        fail(`${field}.jsonPaths[${index}] is invalid: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return pathValue;
+    });
+  }
+  if (item.regex !== undefined) {
+    if (!Array.isArray(item.regex)) fail(`${field}.regex must be an array`);
+    if (item.regex.length > 20) fail(`${field}.regex supports at most 20 rules`);
+    normalize.regex = item.regex.map((rawRule, index) => {
+      const ruleField = `${field}.regex[${index}]`;
+      const rule = expectObject(rawRule, ruleField);
+      rejectUnknownKeys(rule, ["pattern", "replacement", "flags"], ruleField);
+      const pattern = expectString(rule.pattern, `${ruleField}.pattern`);
+      if (pattern.length > 500) fail(`${ruleField}.pattern is too long`);
+      let replacement: string | undefined;
+      if (rule.replacement !== undefined) {
+        if (typeof rule.replacement !== "string" || /[\0\r\n]/.test(rule.replacement)) {
+          fail(`${ruleField}.replacement must be a single-line string`);
+        }
+        if (rule.replacement.length > 500) fail(`${ruleField}.replacement is too long`);
+        replacement = rule.replacement;
+      }
+      let flags = "";
+      if (rule.flags !== undefined) {
+        flags = expectString(rule.flags, `${ruleField}.flags`);
+        if (!/^[ims]*$/.test(flags)) fail(`${ruleField}.flags may contain only i, m and s`);
+      }
+      try {
+        new RegExp(pattern, flags);
+      } catch (err) {
+        fail(`${ruleField}.pattern is not a valid regular expression: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const parsed: ProbeNormalizeRegex = { pattern, ...(replacement !== undefined ? { replacement } : {}), ...(flags ? { flags } : {}) };
+      return parsed;
+    });
+  }
+  return normalize;
+}
 
 function validateProbes(value: unknown, field: string): ProbeSpec[] {
   if (value === undefined) return [];
@@ -217,7 +373,20 @@ function validateProbes(value: unknown, field: string): ProbeSpec[] {
     const item = expectObject(raw, `${field}[${index}]`);
     rejectUnknownKeys(
       item,
-      ["name", "method", "path", "headers", "body", "expectedStatus", "compareBody", "source"],
+      [
+        "name",
+        "method",
+        "path",
+        "headers",
+        "body",
+        "expectedStatus",
+        "compareBody",
+        "assertions",
+        "repeat",
+        "normalize",
+        "maxLatencyDeltaMs",
+        "source",
+      ],
       `${field}[${index}]`
     );
     const methodRaw =
@@ -267,6 +436,38 @@ function validateProbes(value: unknown, field: string): ProbeSpec[] {
       expectedStatus = item.expectedStatus;
     }
     const compareBody = item.compareBody === undefined ? false : expectBoolean(item.compareBody, `${field}[${index}].compareBody`);
+    const assertions =
+      item.assertions === undefined
+        ? undefined
+        : validateAssertions(item.assertions, `${field}[${index}].assertions`);
+    let repeatValue: number | undefined;
+    if (item.repeat !== undefined) {
+      if (
+        typeof item.repeat !== "number" ||
+        !Number.isInteger(item.repeat) ||
+        item.repeat < 1 ||
+        item.repeat > 20
+      ) {
+        fail(`${field}[${index}].repeat must be an integer between 1 and 20`);
+      }
+      repeatValue = item.repeat;
+    }
+    const normalize =
+      item.normalize === undefined
+        ? undefined
+        : validateProbeNormalize(item.normalize, `${field}[${index}].normalize`);
+    let maxLatencyDeltaMs: number | undefined;
+    if (item.maxLatencyDeltaMs !== undefined) {
+      if (
+        typeof item.maxLatencyDeltaMs !== "number" ||
+        !Number.isFinite(item.maxLatencyDeltaMs) ||
+        item.maxLatencyDeltaMs < 0 ||
+        item.maxLatencyDeltaMs > 600_000
+      ) {
+        fail(`${field}[${index}].maxLatencyDeltaMs must be between 0 and 600000`);
+      }
+      maxLatencyDeltaMs = item.maxLatencyDeltaMs;
+    }
     const source = item.source === undefined ? "config" : expectString(item.source, `${field}[${index}].source`);
     probes.push({
       name,
@@ -276,6 +477,10 @@ function validateProbes(value: unknown, field: string): ProbeSpec[] {
       body,
       expectedStatus,
       compareBody,
+      ...(assertions !== undefined ? { assertions } : {}),
+      ...(repeatValue !== undefined ? { repeat: repeatValue } : {}),
+      ...(normalize !== undefined ? { normalize } : {}),
+      ...(maxLatencyDeltaMs !== undefined ? { maxLatencyDeltaMs } : {}),
       source,
     });
   }
@@ -422,6 +627,7 @@ interface RawConfig {
   execution?: Record<string, unknown>;
   secrets?: Record<string, SecretReference>;
   timeoutMs?: number;
+  historyDir?: string;
 }
 
 function loadRawConfig(filePath: string): { raw: RawConfig; configDir: string } {
@@ -463,6 +669,7 @@ function parseRawConfigValue(parsed: unknown): RawConfig {
       "execution",
       "secrets",
       "timeoutMs",
+      "historyDir",
     ],
     "config"
   );
@@ -509,6 +716,7 @@ function parseRawConfigValue(parsed: unknown): RawConfig {
     }
     raw.timeoutMs = obj.timeoutMs;
   }
+  if (obj.historyDir !== undefined) raw.historyDir = expectString(obj.historyDir, "historyDir");
   return raw;
 }
 
@@ -885,6 +1093,17 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
   const verification = parseRawVerification(raw.verification, cli);
 
   const timeoutMs = raw.timeoutMs ?? 120_000;
+  const historyRaw = cli.historyDir ?? raw.historyDir;
+  let historyDir: string | undefined;
+  if (historyRaw !== undefined) {
+    historyDir = cli.historyDir
+      ? path.resolve(cwd, historyRaw)
+      : path.resolve(configDir, historyRaw);
+    if (fs.existsSync(historyDir) && !fs.statSync(historyDir).isDirectory()) {
+      fail(`historyDir must be a directory: ${historyDir}`);
+    }
+    sources.push(cli.historyDir ? "cli:--history-dir" : "config:historyDir");
+  }
 
   const outputBaseDir = cli.configPath ? configDir : cwd;
   const reportOverride = cli.out;
@@ -980,6 +1199,7 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
     execution,
     secrets,
     timeoutMs,
+    historyDir: historyDir ?? null,
   };
 
   return {
@@ -1001,6 +1221,7 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
     execution,
     secrets,
     timeoutMs,
+    ...(historyDir ? { historyDir } : {}),
     configFile: cli.configPath ? path.resolve(cwd, cli.configPath) : undefined,
     configSha256: sha256(JSON.stringify(canonical)),
     configSources: sources,
@@ -1049,7 +1270,7 @@ export function loadConfigs(options: LoadConfigOptions): NormalizedConfig[] {
       fail(`--${flag} cannot be overridden on the CLI with a multi-service config; configure it in the config`);
     }
   }
-  const rootKeys = ["version", "repo", "base", "candidate", "remediated", "outputs", "execution", "secrets", "timeoutMs"];
+  const rootKeys = ["version", "repo", "base", "candidate", "remediated", "outputs", "execution", "secrets", "timeoutMs", "historyDir"];
   const serviceKeys = [
     "name",
     "project",

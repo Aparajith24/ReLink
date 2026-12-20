@@ -177,11 +177,13 @@ export function compareProbes(
         });
         continue;
       }
+      const baseBodyHash = base?.normalizedBodySha256 ?? base?.bodySha256 ?? null;
+      const candBodyHash = cand?.normalizedBodySha256 ?? cand?.bodySha256 ?? null;
       if (
         spec.compareBody &&
-        base?.bodySha256 !== null &&
-        cand?.bodySha256 !== null &&
-        base?.bodySha256 !== cand?.bodySha256
+        baseBodyHash !== null &&
+        candBodyHash !== null &&
+        baseBodyHash !== candBodyHash
       ) {
         reasons.push("response body hash changed (compareBody=true)");
         comparisons.push({
@@ -198,15 +200,48 @@ export function compareProbes(
           kind: "runtime-probe",
           name: spec.name,
           message: `probe ${spec.name} body changed on candidate (compareBody=true)`,
-          baseline: base?.bodySha256 ?? "",
-          candidate: cand?.bodySha256 ?? "",
+          baseline: baseBodyHash,
+          candidate: candBodyHash,
+          probe: spec.name,
+          commandId: cand?.commandId ?? null,
+        });
+        continue;
+      }
+      const baseLatency = base?.latency?.medianMs ?? base?.durationMs ?? null;
+      const candLatency = cand?.latency?.medianMs ?? cand?.durationMs ?? null;
+      if (
+        spec.maxLatencyDeltaMs !== undefined &&
+        baseLatency !== null &&
+        candLatency !== null &&
+        candLatency - baseLatency > spec.maxLatencyDeltaMs
+      ) {
+        const delta = Math.round(candLatency - baseLatency);
+        reasons.push(
+          `median latency increased by ${delta}ms (limit ${spec.maxLatencyDeltaMs}ms; baseline ${baseLatency}ms, candidate ${candLatency}ms)`
+        );
+        comparisons.push({
+          probe: spec,
+          baseline: base,
+          candidate: cand,
+          remediated: rem,
+          classification: "candidate_regression",
+          status: "FAIL",
+          reasons,
+        });
+        regressions.push({
+          id: `probe:${spec.name}:latency`,
+          kind: "runtime-probe",
+          name: spec.name,
+          message: `probe ${spec.name} median latency increased by ${delta}ms on candidate (limit ${spec.maxLatencyDeltaMs}ms)`,
+          baseline: `${baseLatency}ms`,
+          candidate: `${candLatency}ms`,
           probe: spec.name,
           commandId: cand?.commandId ?? null,
         });
         continue;
       }
       reasons.push(`same passing HTTP status on baseline and candidate (${bCode})`);
-      if (spec.compareBody === false && base?.bodySha256 !== cand?.bodySha256) {
+      if (spec.compareBody === false && baseBodyHash !== candBodyHash) {
         reasons.push("response body differs but compareBody is false; status-only gate");
       }
       comparisons.push({
@@ -222,8 +257,11 @@ export function compareProbes(
     }
 
     if (basePass && !candPass) {
+      const candidateFailure = cand?.failureReason ?? cand?.error;
       reasons.push(
-        `candidate probe failed while baseline passed (${probeFailureLabel(bCode)} -> ${probeFailureLabel(cCode)})`
+        `candidate probe failed while baseline passed (${probeFailureLabel(bCode)} -> ${probeFailureLabel(cCode)})${
+          candidateFailure ? `: ${candidateFailure}` : ""
+        }`
       );
       comparisons.push({
         probe: spec,
@@ -238,7 +276,9 @@ export function compareProbes(
         id: `probe:${spec.name}:status`,
         kind: "runtime-probe",
         name: spec.name,
-        message: `probe ${spec.name} (${spec.method} ${spec.path}) changed from passing ${probeFailureLabel(bCode)} to failing ${probeFailureLabel(cCode)}`,
+        message: `probe ${spec.name} (${spec.method} ${spec.path}) changed from passing ${probeFailureLabel(bCode)} to failing ${probeFailureLabel(cCode)}${
+          candidateFailure ? `: ${candidateFailure}` : ""
+        }`,
         baseline: probeFailureLabel(bCode),
         candidate: probeFailureLabel(cCode),
         probe: spec.name,

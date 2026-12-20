@@ -537,6 +537,127 @@ describe("verification policy", () => {
     expect(strict.policy.decision).toBe("REGRESSION");
   });
 
+  test("candidate assertion failure with the same HTTP status is a regression", () => {
+    const spec: ProbeSpec = {
+      ...makeProbeSpec(),
+      assertions: [
+        { type: "status", equals: 200 },
+        { type: "json-path", path: "$.status", equals: "ACTIVE" },
+      ],
+    };
+    const baselineProbe = makeExecution({
+      ref: "baseline",
+      httpStatus: 200,
+      status: "PASS",
+      probe: spec,
+    });
+    const candidateProbe: ProbeExecution = {
+      ...makeExecution({
+        ref: "candidate",
+        httpStatus: 200,
+        status: "FAIL",
+        probe: spec,
+      }),
+      failureReason: "$.status equals ACTIVE (actual: FROZEN)",
+    };
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [baselineProbe]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [candidateProbe]),
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("REGRESSION");
+    expect(result.regressions[0].message).toContain("FROZEN");
+    expect(result.probeComparisons[0].reasons.join(" ")).toContain("FROZEN");
+  });
+
+  test("normalized body hashes drive compareBody comparisons", () => {
+    const spec = makeProbeSpec(true);
+    const normalizedSame = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          {
+            ...makeExecution({ ref: "baseline", httpStatus: 200, status: "PASS", probe: spec, bodySha256: "raw-a" }),
+            normalizedBodySha256: "normalized-same",
+          },
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          {
+            ...makeExecution({ ref: "candidate", httpStatus: 200, status: "PASS", probe: spec, bodySha256: "raw-b" }),
+            normalizedBodySha256: "normalized-same",
+          },
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(normalizedSame.policy.decision).toBe("VERIFIED");
+
+    const normalizedDifferent = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          {
+            ...makeExecution({ ref: "baseline", httpStatus: 200, status: "PASS", probe: spec, bodySha256: "raw-a" }),
+            normalizedBodySha256: "normalized-a",
+          },
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          {
+            ...makeExecution({ ref: "candidate", httpStatus: 200, status: "PASS", probe: spec, bodySha256: "raw-b" }),
+            normalizedBodySha256: "normalized-b",
+          },
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(normalizedDifferent.policy.decision).toBe("REGRESSION");
+    expect(normalizedDifferent.regressions[0].id).toBe("probe:health:body");
+  });
+
+  test("latency increase above the configured limit is a regression", () => {
+    const spec: ProbeSpec = { ...makeProbeSpec(), maxLatencyDeltaMs: 100 };
+    const latency = (medianMs: number) => ({
+      samples: 3,
+      minMs: medianMs,
+      maxMs: medianMs,
+      meanMs: medianMs,
+      medianMs,
+      p95Ms: medianMs,
+    });
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          {
+            ...makeExecution({ ref: "baseline", httpStatus: 200, status: "PASS", probe: spec }),
+            latency: latency(100),
+          },
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          {
+            ...makeExecution({ ref: "candidate", httpStatus: 200, status: "PASS", probe: spec }),
+            latency: latency(260),
+          },
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("REGRESSION");
+    expect(result.regressions[0].id).toBe("probe:health:latency");
+    expect(result.regressions[0].message).toContain("160ms");
+  });
+
   test("candidate tests UNVERIFIED is reported UNVERIFIED, not a false pass", () => {
     const result = evaluatePolicy({
       config: makeConfig({ requireRuntimeProbes: false }),
