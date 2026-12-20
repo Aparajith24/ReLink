@@ -59,6 +59,11 @@ error. See [Setup](#setup) for the image list and full configuration.
 
 - Explicit validated JSON configuration (refs, commands/probe/runtime env, readiness, dependency
   services, limits, secrets, per-service multi-project config).
+- Semantic probe assertions (`status`, `json-path` equals/notEquals/valueType/exists), response
+  normalization, repeated probes and latency distributions/comparisons.
+- Optional historical evidence context (`historyDir` / `--history-dir`): aggregates prior
+  `relink.evidence.v1` runs, merges behavior graphs, prioritizes historically risky probes and adds
+  recurrence/dependency recommendations.
 - Baseline/candidate/repaired verification with four-state checks
   (`PASS`, `FAIL`, `UNKNOWN`, `UNVERIFIED`) and four policy decisions
   (`VERIFIED`, `REGRESSION`, `INCONCLUSIVE`, `UNVERIFIED`).
@@ -84,8 +89,13 @@ error. See [Setup](#setup) for the image list and full configuration.
 - Structured evidence (`relink.evidence.v1`), summary JSON (`relink.summary.v2`), Markdown report,
   hashed command logs, setup diagnostics, failure record (`relink.failure.v1`) and a typed
   `relink.behavior-graph.v1` projection.
-- Failure classification: `PRE_EXISTING_FAILURE`, `CANDIDATE_REGRESSION`, `ENVIRONMENT_FAILURE`,
-  `TOOL_FAILURE`, `TEST_INSTABILITY`, `SECURITY_UNRESOLVED`, `UNVERIFIED`.
+ - Failure classification: `PRE_EXISTING_FAILURE`, `CANDIDATE_REGRESSION`, `ENVIRONMENT_FAILURE`,
+   `TOOL_FAILURE`, `TEST_INSTABILITY`, `SECURITY_UNRESOLVED`, `UNVERIFIED`.
+- Deterministic repository discovery preflight (`--discover`, `--config-out`) and opt-in
+  `--auto-config` execution: repository profile, inferred commands/runtime/probes, generated
+  config and explicit blockers without modifying project source or reading real `.env` files.
+- Cheap `--smoke` candidate preflight: one temporary worktree, optional install/setup/build,
+  runtime start/readiness and one safe probe; no test suite and no baseline comparison.
 - GitHub composite Action, Maven plugin wrapper and a CLI (`relink`) with explicit `--demo`.
 - Automated tests covering config, state/policy, evidence, probes, secrets, monorepo services,
   Docker isolation/cleanup, and controlled Node/Python/Flask/Java Maven/Java Gradle fixtures.
@@ -136,6 +146,88 @@ probe derivation, secrets/redaction, monorepo services, Docker isolation/timeout
 controlled Node/Python/Flask/Java Maven/Java Gradle regression fixtures.
 
 ## Running ReLink
+
+### Auto-discovery preflight (deterministic)
+
+Try this before writing a config by hand. It inspects the repository without running project
+code, builds, containers or reading real `.env` files:
+
+```bash
+cd /path/to/your/repo
+/path/to/ReLink/src/cli.ts --discover --base origin/main --candidate HEAD
+```
+
+Write the generated config to a file:
+
+```bash
+bun run /path/to/ReLink/src/cli.ts --discover \
+  --repo /path/to/your/repo --base origin/main --candidate HEAD \
+  --config-out relink.auto.json
+```
+
+Or generate and immediately verify with it:
+
+```bash
+bun run /path/to/ReLink/src/cli.ts --auto-config \
+  --repo /path/to/your/repo --base origin/main --candidate HEAD \
+  --fail-on-regression
+```
+
+Discovery reads project manifests (`package.json`, Python files, `pom.xml`/Gradle), package
+scripts, lockfiles, OpenAPI, existing source/test route declarations, `.env.example`/`.sample`/
+`.template`, and Compose/CI image declarations. It returns:
+
+- `relink.repo-profile.v1`: candidate projects, scores/reasons, inferred commands, package
+  manager, runtime command, readiness, probes, env key names, required services and warnings.
+- `relink.discovery.v1` (CLI output): the profile, generated schema-v1 config, plan and explicit
+  blockers/warnings.
+
+It never modifies project files or invents credentials. Honest blockers are returned for missing
+runtime entry points, missing probes, external services (PostgreSQL/Redis/etc.) and required
+secret-like environment variables. `--discover` is a fast preflight; `--auto-config` stops before
+execution when blockers exist unless you pass `--ignore-discovery-blockers`. Generated configs
+remain strict: `requireRuntimeProbes: true`, so a run without live probes is `UNVERIFIED`, not
+`VERIFIED`. When dependency install/build may download packages, generated configs explicitly set
+`execution.network: "registry"` (review it before use). If `--base`/`--candidate` are omitted with
+`--discover`, the output uses `HEAD/HEAD` only for discovery and warns you to set real refs.
+
+Discovery is deterministic and does not use AI. A future opt-in config-planning/repair pass can
+use this structured profile and diagnostics; the verification verdict will remain deterministic.
+
+### Cheap smoke preflight
+
+Before running the full baseline/candidate verification, check whether the candidate can
+install/build, start and answer one safe probe:
+
+```bash
+# With an explicit config
+bun run /path/to/ReLink/src/cli.ts --config relink.config.json --smoke
+
+# With deterministic discovery (base is required by generated config validation)
+bun run /path/to/ReLink/src/cli.ts --smoke \
+  --repo /path/to/your/repo --base origin/main --candidate HEAD
+
+# Same as --auto-config --smoke; optionally write report/JSON
+bun run /path/to/ReLink/src/cli.ts --smoke --repo /path/to/your/repo \
+  --base origin/main --candidate HEAD \
+  --out smoke.md --json smoke.json
+```
+
+`--smoke` runs only on the candidate ref. It creates a temporary worktree, installs
+dependencies when configured (or inferred for Node), runs configured setup/build commands,
+starts `runtime.command`, waits for readiness and executes at most one safe health/GET/HEAD
+probe. It skips the existing test suite and does not compare baseline/candidate responses, so it
+is **never** a `VERIFIED` result — only a preflight. Output status is:
+
+- `PASS`: candidate built, started, became ready and the selected probe passed;
+- `FAIL`: install/setup/build/start/readiness or the selected probe failed;
+- `BLOCKED`: required runtime/probes/secrets/environment were missing before execution.
+
+The structured output (`relink.smoke.v1`) records phases, commands, diagnostics, probe evidence,
+runtime stages, limitations and artifacts. `--smoke` prints the Markdown report (or writes it to
+`--out`) and writes JSON when `--json` is supplied. Worktrees/containers are cleaned up on all
+paths; a cleanup failure is reported and downgrades a passing status. `--smoke` without
+`--config` implies auto-discovery and requires `--base`/`--candidate`.
 
 ### Explicit config (recommended)
 
@@ -293,10 +385,82 @@ bun run src/cli.ts \
 | `--module`, `--test-filter`, `--no-linkage`, `--remediate` | Maven/Spring options |
 | `--executor <docker\|local>` | Execution mode; `docker` default, `local` explicit unsandboxed opt-in |
 | `--network <none\|registry>` | Docker network mode override; `none` default, `registry` explicit bridge opt-in |
+| `--history-dir <path>` | Directory of prior evidence JSON for historical context |
+| `--discover` | Print deterministic repository profile, generated config, plan and blockers; does not execute |
+| `--config-out <path>` | With `--discover`, write the generated config JSON to this path |
+| `--auto-config` | Discover and verify with generated config (requires explicit `--base`/`--candidate`) |
+| `--ignore-discovery-blockers` | With `--auto-config`, run despite discovery blockers (strict gates still apply) |
+| `--smoke` | Cheap candidate-only install/build/start/readiness/one-probe preflight (not full verification) |
 | `--fail-on-regression` | Exit 1 when candidate-only regressions are found |
 | `--fail-on-unverified` | Exit 1 unless policy decision is `VERIFIED` |
 | `--demo` | Explicit demo: ephemeral Java SnakeYAML fixture (not a hidden fallback) |
 | `--help`, `-h` | Usage |
+
+### Semantic probe assertions
+
+Probes can declare assertions instead of relying only on status or a raw body hash:
+
+```json
+{
+  "name": "get-account",
+  "method": "GET",
+  "path": "/api/accounts/123",
+  "repeat": 3,
+  "maxLatencyDeltaMs": 250,
+  "normalize": {
+    "jsonPaths": ["$.requestId", "$.serverTime"],
+    "regex": [{ "pattern": "generated-[0-9]+", "replacement": "generated-X" }]
+  },
+  "assertions": [
+    { "type": "status", "equals": 200 },
+    { "type": "json-path", "path": "$.status", "equals": "ACTIVE" },
+    { "type": "json-path", "path": "$.balance", "valueType": "number" },
+    { "type": "json-path", "path": "$.items[0].id", "exists": true }
+  ]
+}
+```
+
+- `assertions` supports `status` and `json-path` assertions (`equals`, `notEquals`, `valueType`,
+  `exists`; JSON paths are `$`, `$.field`, bracket keys and array indexes).
+- `normalize` removes volatile JSON paths and applies regex replacements before the optional
+  `compareBody` SHA-256 comparison. Raw and normalized hashes are both recorded.
+- `repeat` executes a probe up to 20 times; responses are recorded per attempt and status, assertion
+  or body inconsistency across attempts fails the probe.
+- `latency` statistics (`min`, `max`, `mean`, `median`, `p95`, sample count) are recorded in evidence
+  and the report. `maxLatencyDeltaMs` turns a median candidate latency increase over baseline into
+  a probe regression.
+- Assertion results are recorded in evidence JSON and rendered in the Markdown report's **Probe
+  assertion details** table. Known configured secrets are redacted from assertion values.
+
+Semantic assertions apply to configured/staged runtime probes (Node, Python, Gradle and Java Maven
+with `runtime.command`). The legacy Maven auto-boot fallback still evaluates route-derived probes
+using status and optional body hashes only.
+
+### Historical evidence context
+
+Set `historyDir` in `relink.config.json` to a directory of previous `relink.evidence.v1` JSON files
+(or pass `--history-dir`). Relink:
+
+- filters prior runs to the same repository root and project subpath;
+- aggregates prior probe pass/failure/regression counts, dependency changes and regression history;
+- merges prior `relink.behavior-graph.v1` entities/relations;
+- executes historically regressed/failing probes first;
+- adds history-informed recommendations and recurrence warnings to evidence, summary and Markdown
+  reports without changing deterministic verification decisions.
+
+```json
+{
+  "version": 1,
+  "repo": ".",
+  "historyDir": "relink-history",
+  "base": "origin/main",
+  "candidate": "HEAD"
+}
+```
+
+Point `outputs.evidence` at that directory (or copy evidence files there) to accumulate history
+between runs. History is local JSON evidence; no graph database is required. Private customer
+evidence must remain isolated per tenant.
 
 ### Demo fixture
 
@@ -339,14 +503,16 @@ Pre-existing baseline failures are recorded separately and never blamed on the c
 | Check | Result |
 | --- | --- |
 | `bun run typecheck` | Pass |
-| `bun run test` | **60 pass, 0 fail**; 407 `expect()` calls across 8 files; ~145s with Docker fixtures |
-| `bun run build:npm` | Pass; bundled `dist/cli.js` |
-| `npm pack --dry-run` | Pass; 6 files, 101.3 kB tarball |
+| `bun run test` | **75 pass, 6 skip, 0 fail**; 480 `expect()` calls across 11 files; ~73s (6 Docker fixture tests skipped because the Docker daemon was unavailable on this run) |
+| `bun run build:npm` | Pass; bundled `dist/cli.js` (`0.49 MB`) |
+| `npm pack --dry-run` | Pass; 6 files, 128.9 kB tarball |
 | `mvn -q -f maven-plugin/pom.xml package -DskipTests` | Pass |
 
 The test files cover config/validation, state transitions, policy/classification, evidence and
-behavior graph, probe derivation, secrets/redaction, monorepo services, submodule preparation,
-Docker isolation/timeout/cleanup, and controlled regression fixtures.
+behavior graph, probe derivation, semantic assertions, response normalization, repeated probes,
+latency comparisons, secrets/redaction, monorepo services, submodule preparation, Docker
+isolation/timeout/cleanup, deterministic discovery/auto-config, smoke preflight, and controlled
+regression fixtures.
 
 ### Controlled regression fixtures
 
@@ -358,6 +524,10 @@ Docker isolation/timeout/cleanup, and controlled regression fixtures.
 | Java/Spring Gradle runtime fixture | Candidate endpoint returns `500` vs baseline `200`; policy `REGRESSION` in Docker |
 | Pre-existing failure fixture | Failures present on baseline and candidate are classified as `PRE_EXISTING_FAILURE` / `INCONCLUSIVE`, not attributed to the candidate |
 | Docker isolation/cleanup fixture | Host secrets/files are unavailable inside the container; default network denies egress; timeouts remove containers; worktrees are cleaned up; logs are secret-redacted |
+| Semantic assertion / repeated-probe fixture | JSON-path assertions pass on baseline and fail on candidate while HTTP status remains `200`; `repeat: 3` records latency stats/samples and normalization removes dynamic fields |
+| Historical evidence fixture | Prior regression/probe/graph evidence is loaded, merged, used to prioritize risky probes, and produces recurrence recommendations |
+| Deterministic discovery / auto-config fixture | Node workspace, FastAPI and Spring Boot profiles generate valid configs with runtime/probes; external services and env blockers are reported honestly; generated Node config runs live probes and catches a candidate-only `500` regression |
+| Smoke preflight fixture | Candidate-only install/start/readiness and one health probe pass or fail; missing runtime/probes returns `BLOCKED`; worktree is cleaned up on all paths |
 
 ### Real dependency PR validation
 
@@ -373,21 +543,59 @@ were detected in **16/16** runs. That benchmark used library/broken-baseline rep
 configured runtime service, so it produced **0 live runtime probes**; average runtime was 103.8s
 (median 68.5s, max 363s). The three application PRs above are the live-probe validation.
 
+### P1 real-world application benchmark
+
+A separate P1 benchmark ran **21 additional public application repositories** with generic
+auto-configuration (automatic project discovery, ecosystem detection, dependency install
+heuristics and same-commit baseline/candidate refs; no repository-specific source edits or
+per-repository code fixes) across Node/TypeScript, Python and Java/Spring.
+
+| Metric | Result |
+| --- | --- |
+| Repositories attempted | 21 |
+| Decision: `VERIFIED` | 1 — `edwinhern/express-typescript` (20 live probes all `200`) |
+| Decision: `INCONCLUSIVE` | 11 |
+| Decision: `UNVERIFIED` | 8 |
+| Decision: `TIMEOUT` | 1 — `spring-petclinic-rest` |
+| Build `PASS` | 13 / 21 |
+| Tests `PASS` | 6 / 21 |
+| Services ready with live probe execution | 2 / 21 (`express-typescript`, `node-express-realworld-example-app`) |
+| Live runtime probe executions | 30 |
+| Same-commit false `REGRESSION` signals | 0 (no policy regression on any same-commit run) |
+| `VERIFIED` without runtime probes | 0 |
+
+The benchmark exposed concrete gaps rather than hiding them: apps requiring databases/auth,
+missing start scripts, Python install failures, nested project roots and heavy Spring builds.
+Two generic fixes came out of it: empty bytecode index inputs no longer crash and Node
+`scripts.start:prod` is now used as a runtime fallback. The same-commit benchmark measures false
+regressions and runtime reachability; it cannot estimate false-`VERIFIED` rates for real bugs —
+the controlled semantic fixtures cover that direction.
+
+`INCONCLUSIVE` repositories: `fastapi-crud-sync`, `flask-realworld-example-app`,
+`full-stack-fastapi-postgresql`, `full-stack-fastapi-template`, `gs-scheduling-tasks`,
+`nestjs-realworld-example-app`, `node-express-mongoose`, `node-express-realworld-example-app`,
+`spring-boot-realworld-example-app`, `spring-petclinic`, `template-nodejs`.
+`UNVERIFIED` repositories: `express-example`, `flask-by-example`, `gs-accessing-data-jpa`,
+`gs-rest-service`, `gs-serving-web-content`, `gs-spring-boot`, `gs-uploading-files`, `microblog`.
+
 Real-repository outcomes depend on the configured service command, readiness check and probes.
 The fixture suite is the primary source of truth; absent coverage is reported as `UNVERIFIED`, not
 claimed as safe.
 
 ## Evidence outputs
 
-- **Markdown report** — decision, coverage, execution matrix, dependency changes, probe comparison,
-  regressions, pre-existing failures, Java route coverage, remediation suggestions, limitations,
-  versions and commands.
+- **Markdown report** — decision, coverage, execution matrix, dependency changes, probe comparison
+  and assertion details, regressions, pre-existing failures, Java route coverage, remediation
+  suggestions, limitations, versions and commands.
 - **Summary JSON** (`relink.summary.v2`) — machine-readable policy/regressions/probes/refs.
 - **Evidence JSON** (`relink.evidence.v1`) — run/commit/config/execution environment metadata,
-  commands with exit code/timing/hashes/log references, tests, probes, runtime lifecycle stages,
-  route evidence, limitations, policy and a typed `relink.behavior-graph.v1`.
+  commands with exit code/timing/hashes/log references, tests, probes with assertion results,
+  repeated samples and latency distributions, runtime lifecycle stages, route evidence,
+  historical context (`relink.history.v1`), limitations, policy and a typed
+  `relink.behavior-graph.v1`.
 - **Command logs** — under `<artifactsDir>/<runId>/logs/`; secrets redacted; response bodies are
-  not stored (status/body hash/byte count only).
+  not stored (status/body hash/byte count only). Configured semantic assertion actual values are
+  recorded in evidence JSON (known secrets redacted).
 
 If orchestration fails, worktrees/containers are cleaned up, a `relink.failure.v1` record is written
 and persisted logs are preserved.
