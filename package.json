@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "verify": "bun run src/cli.ts",
+    "demo": "bun run src/cli.ts --demo --executor local",
     "test": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/pipeline.test.ts test/services.test.ts test/docker.test.ts test/integration.test.ts",
     "relink": "bun run src/cli.ts",
     "build:npm": "bun build src/cli.ts --target=node --format=esm --outfile=dist/cli.js && node scripts/postbuild-npm.mjs",
