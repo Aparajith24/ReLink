@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { planConfigWithAI, serializeAIConfigAudit } from "./core/ai-config.js";
 import {
   ConfigError,
   loadConfigs,
@@ -12,7 +13,14 @@ import { GitValidationError } from "./core/git.js";
 import { buildVerificationPlan } from "./core/plan.js";
 import { buildAutoConfig, discoverRepository, DiscoveryError } from "./core/repo-discovery.js";
 import { formatSmokeReport, runSmokeVerification } from "./core/smoke.js";
-import type { RunMode } from "./core/types.js";
+import type { RepositoryProfile } from "./core/repo-discovery.js";
+import type { SmokeResult } from "./core/smoke.js";
+import type {
+  AIConfigDiagnostic,
+  AIConfigPlanAudit,
+  NormalizedConfig,
+  RunMode,
+} from "./core/types.js";
 
 function printUsage(): void {
   console.log(`ReLink — verifies dependency upgrades against reproducible execution evidence
@@ -51,6 +59,10 @@ Options:
   --config-out <path>       With --discover, write the generated config JSON to this path
   --ignore-discovery-blockers  With --auto-config, run even when discovery reported blockers
   --smoke                   Cheap candidate-only install/build/start/readiness/one-probe check (requires --config or auto-discovery)
+  --ai-config               Opt-in AI config proposal/repair; requires --auto-config or --smoke
+  --ai-endpoint <url>       OpenAI-compatible chat-completions endpoint (default: OpenAI; env RELINK_AI_ENDPOINT)
+  --ai-model <name>         AI model name (env RELINK_AI_MODEL; default: gpt-4o-mini)
+  --ai-log <path>           Write an AI planning audit JSON log (requires --ai-config)
   --demo                    Explicit demo mode: ephemeral java-service fixture
   --help, -h                Show this message
 
@@ -111,6 +123,29 @@ function writeConfigFile(filePath: string, config: Record<string, unknown>): str
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
   fs.writeFileSync(resolved, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   return resolved;
+}
+
+function writeAIConfigAudit(filePath: string | undefined, plan: AIConfigPlanAudit): void {
+  if (!filePath) return;
+  const resolved = path.resolve(process.cwd(), filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, serializeAIConfigAudit(plan), "utf8");
+  console.error(`AI config plan audit: ${resolved}`);
+}
+
+function smokeDiagnostics(smoke: SmokeResult): AIConfigDiagnostic[] {
+  return smoke.diagnostics.slice(0, 20).map((diagnostic) => ({
+    code: diagnostic.code,
+    stage: diagnostic.stage,
+    severity: diagnostic.severity,
+    message: diagnostic.message,
+  }));
+}
+
+function externalDiscoveryBlockers(blockers: string[]): string[] {
+  return blockers.filter((blocker) =>
+    /^(?:EXTERNAL_SERVICE_REQUIRED|ENV_CONFIGURATION_REQUIRED):/.test(blocker)
+  );
 }
 
 function printDiscoveryBlockers(blockers: string[]): void {
@@ -190,6 +225,15 @@ async function main(): Promise<void> {
     printUsage();
     return;
   }
+  if (cli.aiConfig && !cli.autoConfig && !cli.smoke) {
+    throw new ConfigError("--ai-config requires --auto-config or --smoke");
+  }
+  if (cli.aiLog && !cli.aiConfig) {
+    throw new ConfigError("--ai-log requires --ai-config");
+  }
+  if (cli.aiConfig && cli.discover) {
+    throw new ConfigError("--ai-config cannot be combined with --discover");
+  }
   if (cli.smoke && !cli.configPath && !cli.demo) {
     cli.autoConfig = true;
   }
@@ -200,6 +244,9 @@ async function main(): Promise<void> {
   let demoRepo: string | undefined;
   let effectiveCli = cli;
   let mode: RunMode = "real";
+  let aiPlan: AIConfigPlanAudit | undefined;
+  let aiProfile: RepositoryProfile | undefined;
+  let preloadedConfigs: NormalizedConfig[] | undefined;
   try {
     if (cli.discover) {
       runDiscovery(cli);
@@ -231,6 +278,7 @@ async function main(): Promise<void> {
         ...(cli.project ? { project: cli.project } : {}),
         ...(cli.ecosystem ? { ecosystem: cli.ecosystem } : {}),
       });
+      aiProfile = profile;
       const discovered = buildAutoConfig(profile, {
         base: cli.base!,
         candidate: cli.candidate!,
@@ -239,11 +287,47 @@ async function main(): Promise<void> {
         ...(cli.executor ? { executor: cli.executor } : {}),
         ...(cli.network ? { network: cli.network } : {}),
       });
-      printDiscoveryBlockers(discovered.blockers);
+      let blockers = discovered.blockers;
+      if (cli.aiConfig) {
+        const baseConfig = loadConfigs({
+          cli: discoveryEffectiveCli(cli),
+          cwd: process.cwd(),
+          configObject: discovered.config,
+          configDir: repo,
+        })[0];
+        const planned = await planConfigWithAI({
+          profile,
+          baseConfig,
+          blockers: discovered.blockers,
+          warnings: discovered.warnings,
+          stage: "initial",
+          ...(cli.aiEndpoint ? { endpoint: cli.aiEndpoint } : {}),
+          ...(cli.aiModel ? { model: cli.aiModel } : {}),
+          hostEnv: process.env,
+        });
+        aiPlan = planned.plan;
+        writeAIConfigAudit(cli.aiLog, aiPlan);
+        console.error(
+          `AI config plan: ${aiPlan.status} | model=${aiPlan.model} | endpoint=${aiPlan.endpointHost} | attempts=${aiPlan.attempts.length}`
+        );
+        if (planned.config) {
+          preloadedConfigs = [planned.config];
+          const verifiedPlan = buildVerificationPlan(planned.config);
+          blockers = [
+            ...new Set([
+              ...verifiedPlan.blockers,
+              ...externalDiscoveryBlockers(discovered.blockers),
+            ]),
+          ];
+        } else if (aiPlan.error) {
+          console.error(`AI config plan error: ${aiPlan.error}`);
+        }
+      }
+      printDiscoveryBlockers(blockers);
       for (const warning of discovered.warnings) {
         console.error(`Discovery warning: ${warning}`);
       }
-      if (discovered.blockers.length > 0) {
+      if (blockers.length > 0) {
         if (!cli.ignoreDiscoveryBlockers) {
           throw new ConfigError(
             "auto-config found discovery blockers; resolve them or inspect `--discover` output. Pass --ignore-discovery-blockers to run anyway."
@@ -257,14 +341,60 @@ async function main(): Promise<void> {
       configDir = repo;
       effectiveCli = discoveryEffectiveCli(effectiveCli);
     }
-    const configs = loadConfigs({
-      cli: effectiveCli,
-      cwd: process.cwd(),
-      ...(configObject ? { configObject, configDir } : {}),
-    });
+    const configs =
+      preloadedConfigs ??
+      loadConfigs({
+        cli: effectiveCli,
+        cwd: process.cwd(),
+        ...(configObject ? { configObject, configDir } : {}),
+      });
     for (const config of configs) {
       if (cli.smoke) {
-        const smoke = await runSmokeVerification({ config });
+        let smoke = await runSmokeVerification({
+          config,
+          ...(aiPlan ? { aiPlan } : {}),
+        });
+        if (cli.aiConfig && smoke.status !== "PASS") {
+          let profile = aiProfile;
+          if (!profile) {
+            try {
+              profile = discoverRepository({
+                repo: config.repo,
+                project: config.project,
+                ecosystem: config.ecosystem,
+              });
+              aiProfile = profile;
+            } catch (err) {
+              console.error(
+                `AI config repair skipped: could not build a repository profile (${err instanceof Error ? err.message : String(err)})`
+              );
+            }
+          }
+          if (profile) {
+            const repaired = await planConfigWithAI({
+              profile,
+              baseConfig: config,
+              blockers: smoke.diagnostics
+                .filter((diagnostic) => diagnostic.severity === "error")
+                .map((diagnostic) => `${diagnostic.code}: ${diagnostic.message}`),
+              warnings: [],
+              diagnostics: smokeDiagnostics(smoke),
+              stage: "smoke-repair",
+              ...(aiPlan ? { previousPlan: aiPlan } : {}),
+              ...(cli.aiEndpoint ? { endpoint: cli.aiEndpoint } : {}),
+              ...(cli.aiModel ? { model: cli.aiModel } : {}),
+              hostEnv: process.env,
+            });
+            aiPlan = repaired.plan;
+            writeAIConfigAudit(cli.aiLog, aiPlan);
+            console.error(
+              `AI config repair: ${aiPlan.status} | model=${aiPlan.model} | attempts=${aiPlan.attempts.length}`
+            );
+            if (repaired.config) {
+              smoke = await runSmokeVerification({ config: repaired.config, aiPlan });
+            }
+          }
+        }
         const report = formatSmokeReport(smoke);
         if (cli.out) {
           const outPath = path.resolve(process.cwd(), cli.out);
@@ -286,7 +416,11 @@ async function main(): Promise<void> {
         if (smoke.status !== "PASS") process.exitCode = 1;
         continue;
       }
-      const result = await runVerification({ config, mode });
+      const result = await runVerification({
+        config,
+        mode,
+        ...(aiPlan ? { aiPlan } : {}),
+      });
       console.log(`\n${"=".repeat(92)}`);
       if (config.serviceName) console.log(`Service: ${config.serviceName}`);
       console.log(result.reportMarkdown);

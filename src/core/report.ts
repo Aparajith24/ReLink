@@ -159,6 +159,27 @@ export function renderVerificationReport(evidence: RunEvidence): string {
     lines.push("");
   }
 
+  if (evidence.aiPlan) {
+    const aiPlan = evidence.aiPlan;
+    lines.push("## 1c. AI configuration plan (opt-in)");
+    lines.push("");
+    lines.push(`- **Status:** ${cell(aiPlan.status)}`);
+    lines.push(`- **Model:** \`${cell(aiPlan.model)}\``);
+    lines.push(`- **Endpoint host:** \`${cell(aiPlan.endpointHost)}\``);
+    lines.push(`- **Attempts:** ${aiPlan.attempts.length}`);
+    if (aiPlan.acceptedConfigSha256) {
+      lines.push(`- **Accepted config SHA-256:** \`${cell(aiPlan.acceptedConfigSha256)}\``);
+    }
+    if (aiPlan.error) lines.push(`- **Error:** ${cell(aiPlan.error)}`);
+    for (const rationale of aiPlan.rationale) lines.push(`- Rationale: ${cell(rationale)}`);
+    for (const attempt of aiPlan.attempts) {
+      lines.push(
+        `- Attempt ${attempt.attempt} (${attempt.stage}): ${cell(attempt.outcome)}${attempt.error ? ` — ${cell(attempt.error)}` : ""}${attempt.validationErrors.length > 0 ? ` — ${cell(attempt.validationErrors[0])}` : ""}`
+      );
+    }
+    lines.push("");
+  }
+
   lines.push("## 2. Regression evidence");
   lines.push("");
   if (evidence.regressions.length === 0) {
@@ -522,6 +543,18 @@ export function buildSummaryJson(evidence: RunEvidence): Record<string, unknown>
       entities: evidence.behaviorGraph.entities.length,
       relations: evidence.behaviorGraph.relations.length,
     },
+    aiPlan: evidence.aiPlan
+      ? {
+          schemaVersion: evidence.aiPlan.schemaVersion,
+          status: evidence.aiPlan.status,
+          model: evidence.aiPlan.model,
+          endpointHost: evidence.aiPlan.endpointHost,
+          attempts: evidence.aiPlan.attempts.length,
+          acceptedConfigSha256: evidence.aiPlan.acceptedConfigSha256 ?? null,
+          rationale: evidence.aiPlan.rationale,
+          error: evidence.aiPlan.error ?? null,
+        }
+      : null,
     history: evidence.history
       ? {
           schemaVersion: evidence.history.schemaVersion,

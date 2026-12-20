@@ -8,6 +8,7 @@ import { createWorktree, resolveCommit, validateGitRepository, type WorktreeHand
 import { listSecretReferences, resolveSecretTemplates } from "./redaction.js";
 import { runRuntimeProbes } from "./runtime.js";
 import type {
+  AIConfigPlanAudit,
   AdapterContext,
   CommandRecord,
   EcosystemId,
@@ -53,6 +54,7 @@ export interface SmokeResult {
   probeSpecs: ProbeSpec[];
   runtimeStages: LifecycleStage[];
   limitations: string[];
+  aiPlan?: AIConfigPlanAudit;
   startedAt: string;
   endedAt: string;
   durationMs: number;
@@ -63,6 +65,7 @@ export interface SmokeOptions {
   config: NormalizedConfig;
   hostEnv?: NodeJS.ProcessEnv;
   mode?: "real";
+  aiPlan?: AIConfigPlanAudit;
 }
 
 const MAX_SMOKE_PROBES = 1;
@@ -248,6 +251,9 @@ export async function runSmokeVerification(options: SmokeOptions): Promise<Smoke
   let candidateCommit: string | null = null;
   let finalStatus: SmokeStatus = "BLOCKED";
   let resultRef: SmokeResult | undefined;
+  for (const limitation of options.aiPlan?.limitations ?? []) {
+    if (!limitations.includes(limitation)) limitations.push(limitation);
+  }
 
   const finish = (status: SmokeStatus): SmokeResult => {
     finalStatus = status;
@@ -275,6 +281,7 @@ export async function runSmokeVerification(options: SmokeOptions): Promise<Smoke
       probeSpecs: config.probes,
       runtimeStages,
       limitations,
+      ...(options.aiPlan ? { aiPlan: options.aiPlan } : {}),
       startedAt,
       endedAt: new Date(endedMs).toISOString(),
       durationMs: Math.max(0, endedMs - startedMs),
@@ -571,6 +578,25 @@ export function formatSmokeReport(result: SmokeResult): string {
     lines.push("");
     for (const diagnostic of result.diagnostics) {
       lines.push(`- **${diagnostic.code}** (${diagnostic.severity}): ${diagnostic.message}`);
+    }
+  }
+  if (result.aiPlan) {
+    lines.push("");
+    lines.push("## AI configuration plan (opt-in)");
+    lines.push("");
+    lines.push(`- **Status:** ${result.aiPlan.status}`);
+    lines.push(`- **Model:** \`${result.aiPlan.model}\``);
+    lines.push(`- **Endpoint host:** \`${result.aiPlan.endpointHost}\``);
+    lines.push(`- **Attempts:** ${result.aiPlan.attempts.length}`);
+    if (result.aiPlan.acceptedConfigSha256) {
+      lines.push(`- **Accepted config SHA-256:** \`${result.aiPlan.acceptedConfigSha256}\``);
+    }
+    if (result.aiPlan.error) lines.push(`- **Error:** ${result.aiPlan.error}`);
+    for (const rationale of result.aiPlan.rationale) lines.push(`- Rationale: ${rationale}`);
+    for (const attempt of result.aiPlan.attempts) {
+      lines.push(
+        `- Attempt ${attempt.attempt} (${attempt.stage}): ${attempt.outcome}${attempt.error ? ` — ${attempt.error}` : ""}${attempt.validationErrors.length > 0 ? ` — ${attempt.validationErrors[0]}` : ""}`
+      );
     }
   }
   if (result.limitations.length > 0) {

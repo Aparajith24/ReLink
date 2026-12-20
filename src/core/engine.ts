@@ -24,6 +24,7 @@ import { loadHistoricalContext, enrichHistoricalContext } from "./history.js";
 import { buildVerificationPlan } from "./plan.js";
 import { buildSummaryJson, renderVerificationReport } from "./report.js";
 import type {
+  AIConfigPlanAudit,
   CheckOutcome,
   CommandRecord,
   DependencyChange,
@@ -219,6 +220,7 @@ export interface RunVerificationOptions {
   config: NormalizedConfig;
   mode: RunMode;
   hostEnv?: NodeJS.ProcessEnv;
+  aiPlan?: AIConfigPlanAudit;
 }
 
 export async function runVerification(
@@ -275,6 +277,7 @@ export async function runVerification(
       ? `${DOCKER_LIMITATION}${config.execution.network === "registry" ? " Network mode is registry/bridge (explicitly opted in), not a registry allowlist." : ""}`
       : LOCAL_LIMITATION;
   const limitations = new Set<string>([baseLimitation]);
+  for (const limitation of options.aiPlan?.limitations ?? []) limitations.add(limitation);
   const worktrees: WorktreeHandle[] = [];
   const collectedDiagnostics: SetupDiagnostic[] = [];
   let verificationPlan: VerificationPlan | undefined;
@@ -576,6 +579,7 @@ export async function runVerification(
         relations: [],
       },
       ...(historicalContext ? { history: historicalContext } : {}),
+      ...(options.aiPlan ? { aiPlan: options.aiPlan } : {}),
     };
     evidence.behaviorGraph = buildBehaviourGraph(
       evidence,
