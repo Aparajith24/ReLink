@@ -393,6 +393,62 @@ describe("verification policy", () => {
     expect(result.policy.preExistingFailures.join(" ")).toContain("health");
   });
 
+  test("an expected 404 probe that passes on both refs is unchanged_pass, not pre-existing failure", () => {
+    const spec: ProbeSpec = {
+      name: "missing",
+      method: "GET",
+      path: "/missing",
+      expectedStatus: 404,
+      compareBody: false,
+      source: "config",
+    };
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          makeExecution({ ref: "baseline", httpStatus: 404, status: "PASS", probe: spec }),
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          makeExecution({ ref: "candidate", httpStatus: 404, status: "PASS", probe: spec }),
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("VERIFIED");
+    expect(result.probeComparisons[0].classification).toBe("unchanged_pass");
+    expect(result.preExistingFailures).toHaveLength(0);
+  });
+
+  test("an expected 404 baseline passing and candidate returning 500 is a regression", () => {
+    const spec: ProbeSpec = {
+      name: "missing",
+      method: "GET",
+      path: "/missing",
+      expectedStatus: 404,
+      compareBody: false,
+      source: "config",
+    };
+    const result = evaluatePolicy({
+      config: makeConfig(),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [
+          makeExecution({ ref: "baseline", httpStatus: 404, status: "PASS", probe: spec }),
+        ]),
+      }),
+      candidate: makeRun("candidate", {
+        runtime: makeRuntime("candidate", [
+          makeExecution({ ref: "candidate", httpStatus: 500, status: "FAIL", probe: spec }),
+        ]),
+      }),
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("REGRESSION");
+    expect(result.probeComparisons[0].classification).toBe("candidate_regression");
+    expect(result.regressions.some((regression) => regression.probe === "missing")).toBe(true);
+  });
+
   test("a candidate service startup failure when baseline started is a regression", () => {
     const spec = makeProbeSpec();
     const baseProbe = makeExecution({

@@ -422,4 +422,117 @@ describe("Java/Spring Maven fixture", () => {
     },
     180_000
   );
+
+  test(
+    "runs the Java Maven application through the configured staged runtime lifecycle",
+    async () => {
+      const root = tempDir("relink-java-runtime-");
+      const sourceFixture = fileURLToPath(new URL("../java-service", import.meta.url));
+      const demoRepo = createEphemeralDemoGitRepo(sourceFixture);
+      tempDirs.push(demoRepo);
+      const configPath = writeConfig(path.join(root, "relink.config.json"), {
+        version: 1,
+        repo: demoRepo,
+        project: "java-service",
+        ecosystem: "java-spring",
+        execution: { mode: "local" },
+        base: "main",
+        candidate: "snyk/upgrade-snakeyaml-2.2",
+        commands: { setup: [] },
+        java: { skipLinkage: true },
+        runtime: {
+          command: [
+            "mvn",
+            "-q",
+            "org.codehaus.mojo:exec-maven-plugin:3.5.0:java",
+            "-Dexec.mainClass=com.example.invoicing.InvoiceServer",
+          ],
+          readyPath: "/health",
+          startupTimeoutMs: 60000,
+          probeTimeoutMs: 5000,
+        },
+        probes: [
+          { name: "health", method: "GET", path: "/health" },
+          {
+            name: "export-yaml",
+            method: "POST",
+            path: "/api/invoices/export-yaml",
+            headers: { "Content-Type": "application/json" },
+            body: '{"customer":"Acme","amountCents":250000}',
+            compareBody: false,
+          },
+        ],
+        verification: { requireRuntimeProbes: true },
+        outputs: {
+          report: "report.md",
+          summary: "summary.json",
+          evidence: "evidence.json",
+          artifactsDir: "artifacts",
+        },
+        timeoutMs: 180000,
+      });
+      const config = loadConfig({ cli: { configPath }, cwd: root });
+      const result = await runVerification({ config, mode: "real" });
+      expect(result.evidence.policy.decision).toBe("REGRESSION");
+      expect(result.evidence.probeComparisons.some((comparison) => comparison.probe.name === "export-yaml" && comparison.baseline?.httpStatus === 200 && comparison.candidate?.httpStatus === 500)).toBe(true);
+      expect(result.evidence.runtimeStages?.some((entry) => entry.ref === "baseline" && entry.stages.some((stage) => stage.name === "readiness" && stage.status === "PASS"))).toBe(true);
+      expect(result.evidence.runtimeStages?.some((entry) => entry.ref === "candidate" && entry.stages.some((stage) => stage.name === "stop" && stage.status === "PASS"))).toBe(true);
+      expect(result.evidence.commands.some((command) => command.label === "runtime-start-config" && command.command === "mvn")).toBe(true);
+      expect(result.reportMarkdown).toContain("Runtime lifecycle stages");
+    },
+    240_000
+  );
+
+  test(
+    "honors configured Maven build/test commands and command environment",
+    async () => {
+      const root = tempDir("relink-java-commands-");
+      const sourceFixture = fileURLToPath(new URL("../java-service", import.meta.url));
+      const demoRepo = createEphemeralDemoGitRepo(sourceFixture);
+      tempDirs.push(demoRepo);
+      const configPath = writeConfig(path.join(root, "relink.config.json"), {
+        version: 1,
+        repo: demoRepo,
+        project: "java-service",
+        ecosystem: "java-spring",
+        execution: { mode: "local" },
+        base: "main",
+        candidate: "fix/upgrade-jackson-yaml-2.15.4",
+        commands: {
+          install: [],
+          build: [
+            "node",
+            "-e",
+            "if (process.env.RELINK_MAVEN_ENV_TEST !== '1') process.exit(1)",
+          ],
+          test: ["mvn", "-q", "test"],
+          env: { RELINK_MAVEN_ENV_TEST: "1" },
+        },
+        java: { skipLinkage: true },
+        verification: { requireRuntimeProbes: false },
+        outputs: {
+          report: "report.md",
+          summary: "summary.json",
+          evidence: "evidence.json",
+          artifactsDir: "artifacts",
+        },
+        timeoutMs: 180000,
+      });
+      const config = loadConfig({ cli: { configPath }, cwd: root });
+      const result = await runVerification({ config, mode: "real" });
+      expect(result.evidence.policy.decision).toBe("VERIFIED");
+      expect(
+        result.evidence.commands.some(
+          (command) => command.label === "mvn-configured-build" && command.exitCode === 0
+        )
+      ).toBe(true);
+      expect(
+        result.evidence.commands.some(
+          (command) => command.label === "mvn-configured-test" && command.exitCode === 0
+        )
+      ).toBe(true);
+      expect(result.evidence.tests.find((entry) => entry.ref === "candidate")?.status).toBe("PASS");
+    },
+    240_000
+  );
 });
