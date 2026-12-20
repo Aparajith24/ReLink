@@ -8,97 +8,19 @@ import type {
   NormalizedConfig,
   ProbeExecution,
   RefRun,
+  SetupDiagnostic,
   TestFailure,
   TestOutcome,
 } from "../core/types.js";
 import { outcomeStatusFromExit } from "../core/policy.js";
+import { resolveSecretTemplates } from "../core/redaction.js";
 import { runRuntimeProbes } from "../core/runtime.js";
 import { derivePythonProbes } from "./probes.js";
-
-interface PythonDependency {
-  name: string;
-  version: string;
-  source: string;
-}
-
-function readRequirements(file: string): PythonDependency[] {
-  if (!fs.existsSync(file)) return [];
-  const deps: PythonDependency[] = [];
-  for (const rawLine of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, "").trim();
-    if (!line || line.startsWith("-")) continue;
-    const match = /^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*==\s*([^\s;]+)/.exec(line);
-    if (!match) continue;
-    deps.push({
-      name: match[1].toLowerCase().replace(/[_.]+/g, "-"),
-      version: match[2].trim(),
-      source: path.basename(file),
-    });
-  }
-  return deps;
-}
-
-function quotedDependencyVersions(block: string): Array<{ name: string; version: string }> {
-  const deps: Array<{ name: string; version: string }> = [];
-  const stringRegex = /["']([^"']+)["']/g;
-  let match: RegExpExecArray | null;
-  while ((match = stringRegex.exec(block)) !== null) {
-    const spec = match[1].trim();
-    const parsed = /^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*==\s*([^\s;]+)/.exec(spec);
-    if (!parsed) continue;
-    deps.push({
-      name: parsed[1].toLowerCase().replace(/[_.]+/g, "-"),
-      version: parsed[2].trim(),
-    });
-  }
-  return deps;
-}
-
-function readPyprojectDeps(file: string): PythonDependency[] {
-  if (!fs.existsSync(file)) return [];
-  const source = fs.readFileSync(file, "utf8");
-  const deps: PythonDependency[] = [];
-  const projectDeps = /dependencies\s*=\s*\[([\s\S]*?)\]/m.exec(source);
-  if (projectDeps) {
-    for (const dep of quotedDependencyVersions(projectDeps[1])) {
-      deps.push({ ...dep, source: "pyproject.toml" });
-    }
-  }
-  const poetryStart = source.search(/\[tool\.poetry\.dependencies\]/);
-  if (poetryStart !== -1) {
-    const rest = source.slice(poetryStart);
-    const nextTable = rest.slice(1).search(/^\s*\[/m);
-    const block = nextTable === -1 ? rest : rest.slice(0, nextTable + 1);
-    const lineRegex = /^\s*([A-Za-z0-9_.-]+)\s*=\s*["']\^?([^"']+)["']/gm;
-    let match: RegExpExecArray | null;
-    while ((match = lineRegex.exec(block)) !== null) {
-      if (match[1].toLowerCase() === "python") continue;
-      deps.push({
-        name: match[1].toLowerCase().replace(/[_.]+/g, "-"),
-        version: match[2].trim(),
-        source: "pyproject.toml",
-      });
-    }
-  }
-  return deps;
-}
-
-function collectPythonDependencies(projectDir: string): Map<string, PythonDependency> {
-  const deps = new Map<string, PythonDependency>();
-  for (const name of [
-    "requirements.txt",
-    "requirements-dev.txt",
-    "requirements-test.txt",
-  ]) {
-    for (const dep of readRequirements(path.join(projectDir, name))) {
-      deps.set(dep.name, dep);
-    }
-  }
-  for (const dep of readPyprojectDeps(path.join(projectDir, "pyproject.toml"))) {
-    deps.set(dep.name, dep);
-  }
-  return deps;
-}
+import {
+  collectPythonDependencies,
+  diffPythonDependencies,
+  discoverPythonDependencyFiles,
+} from "../python-dependencies.js";
 
 function hasPythonTestFiles(projectDir: string): boolean {
   const candidates = ["tests", "test"];
@@ -350,45 +272,26 @@ export class PythonAdapter {
     candidateDir: string,
     _config: NormalizedConfig
   ): Promise<DependencyChange[]> {
-    const before = collectPythonDependencies(baselineDir);
-    const after = collectPythonDependencies(candidateDir);
-    const changes: DependencyChange[] = [];
-    for (const [name, next] of after) {
-      const previous = before.get(name);
-      if (!previous) {
-        changes.push({
-          ecosystem: "python",
-          name,
-          from: "not declared",
-          to: next.version,
-          kind: `${next.source}:added`,
-        });
-      } else if (previous.version !== next.version) {
-        changes.push({
-          ecosystem: "python",
-          name,
-          from: previous.version,
-          to: next.version,
-          kind: next.source,
-        });
-      }
-    }
-    for (const [name, previous] of before) {
-      if (!after.has(name)) {
-        changes.push({
-          ecosystem: "python",
-          name,
-          from: previous.version,
-          to: "removed",
-          kind: `${previous.source}:removed`,
-        });
-      }
-    }
-    return changes;
+    return diffPythonDependencies(baselineDir, candidateDir).map((change) => ({
+      ecosystem: "python" as const,
+      name: change.name,
+      from: change.from,
+      to: change.to,
+      kind: change.source,
+    }));
   }
 
   async verifyRef(ctx: AdapterContext): Promise<RefRun> {
     const { config, projectDir, env, refName, commitSha, gitRef } = ctx;
+    const secretValuesForCommands = ctx.secretValues ?? {};
+    const commandEnv = config.commands.env
+      ? Object.fromEntries(
+          Object.entries(config.commands.env).map(([key, value]) => [
+            key,
+            resolveSecretTemplates(value, secretValuesForCommands, `commands.env.${key}`),
+          ])
+        )
+      : undefined;
     const python = config.python.executable;
     const limitations: string[] = [
       env.mode === "docker"
@@ -397,6 +300,7 @@ export class PythonAdapter {
       "Python support runs pytest/unittest and configured HTTP probes; Django/FastAPI/Flask are not deeply modeled yet",
     ];
     const checks: CheckOutcome[] = [];
+    const setupDiagnostics: SetupDiagnostic[] = [];
 
     // Install: never silently install into the host interpreter. Requires explicit commands.install.
     let install: CheckOutcome | undefined;
@@ -417,6 +321,7 @@ export class PythonAdapter {
           label: "python-install",
           ref: refName,
           commitSha,
+          ...(commandEnv ? { env: commandEnv } : {}),
           timeoutMs: config.timeoutMs,
         });
         install = {
@@ -429,6 +334,16 @@ export class PythonAdapter {
           durationMs: run.result.durationMs,
           reason: run.result.ok ? undefined : run.result.error ?? "install command failed",
         };
+        if (!run.result.ok) {
+          setupDiagnostics.push({
+            code: "PYTHON_INSTALL_FAILED",
+            stage: "install",
+            severity: "error",
+            message: run.result.error ?? "Python dependency installation failed",
+            ref: refName,
+            commandId: run.record.id,
+          });
+        }
       }
       checks.push(install);
     } else if (fs.existsSync(path.join(projectDir, "requirements.txt")) || fs.existsSync(path.join(projectDir, "pyproject.toml"))) {
@@ -441,6 +356,13 @@ export class PythonAdapter {
         commandId: null,
         reason: "dependency declarations found but commands.install is not configured (no implicit host pip install)",
       };
+      setupDiagnostics.push({
+        code: "PYTHON_INSTALL_REQUIRED",
+        stage: "install",
+        severity: "error",
+        message: "Python dependency declarations found but commands.install is not configured",
+        ref: refName,
+      });
     } else {
       install = {
         id: "install",
@@ -460,6 +382,7 @@ export class PythonAdapter {
         label: "python-setup",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       setup = {
@@ -473,7 +396,17 @@ export class PythonAdapter {
         reason: run.result.ok ? undefined : run.result.error ?? "setup/fixture command failed",
       };
       checks.push(setup);
-      if (!run.result.ok) limitations.push("configured setup/fixture command failed on this ref");
+      if (!run.result.ok) {
+        limitations.push("configured setup/fixture command failed on this ref");
+        setupDiagnostics.push({
+          code: "PYTHON_SETUP_FAILED",
+          stage: "setup",
+          severity: "error",
+          message: run.result.error ?? "configured setup/fixture command failed",
+          ref: refName,
+          commandId: run.record.id,
+        });
+      }
     }
 
     // Build/byte-compile check.
@@ -495,6 +428,7 @@ export class PythonAdapter {
           label: "python-build",
           ref: refName,
           commitSha,
+          ...(commandEnv ? { env: commandEnv } : {}),
           timeoutMs: config.timeoutMs,
         });
         build = {
@@ -514,6 +448,7 @@ export class PythonAdapter {
         label: "python-build",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       build = {
@@ -552,6 +487,7 @@ export class PythonAdapter {
         label: "python-test",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       if (run.result.timedOut || run.result.exitCode === null) {
@@ -606,9 +542,35 @@ export class PythonAdapter {
       command: runtime.command,
       commandSource: runtime.source,
     });
-    if (runtimeResult.limitation) limitations.push(runtimeResult.limitation);
+    if (runtimeResult.limitation) {
+      limitations.push(runtimeResult.limitation);
+      setupDiagnostics.push({
+        code: runtimeResult.available ? "RUNTIME_PROBES_UNVERIFIED" : "RUNTIME_NOT_CONFIGURED",
+        stage: "runtime",
+        severity: "warning",
+        message: runtimeResult.limitation,
+        ref: refName,
+      });
+    }
     if (runtimeResult.started && runtimeResult.probes.length === 0) {
       limitations.push("service started but no probes were available");
+      setupDiagnostics.push({
+        code: "RUNTIME_NO_PROBES",
+        stage: "runtime",
+        severity: "warning",
+        message: "service started but no runtime probes were available",
+        ref: refName,
+      });
+    }
+    if (runtimeResult.available && !runtimeResult.started && runtimeResult.error) {
+      setupDiagnostics.push({
+        code: "RUNTIME_START_FAILED",
+        stage: "runtime",
+        severity: "error",
+        message: runtimeResult.error,
+        ref: refName,
+        commandId: runtimeResult.serviceCommandId,
+      });
     }
 
     return {
@@ -620,6 +582,7 @@ export class PythonAdapter {
       build,
       tests,
       runtime: runtimeResult,
+      setupDiagnostics,
       commands: env.getCommands().filter((command) => command.ref === refName),
       limitations,
       details: {
