@@ -14,6 +14,7 @@ import type {
   RemediationEvidence,
   RouteEvidence,
   RuntimeRefResult,
+  SetupDiagnostic,
   TestFailure,
   TestOutcome,
 } from "../core/types.js";
@@ -47,6 +48,7 @@ export interface JavaAdapterOutput {
   routeEvidence: RouteEvidence[];
   remediation: RemediationEvidence[];
   probeSpecs: ProbeSpec[];
+  diagnostics: SetupDiagnostic[];
 }
 
 function commandSummary(event: EngineCommandEvent): string {
@@ -193,6 +195,17 @@ function probeExecutionFromLegacy(
     durationMs: row.durationMs ?? 0,
     commandId: serviceCommandId,
     error: row.errorMessage,
+    request: {
+      method: spec.method,
+      path: spec.path,
+      ...(spec.body !== undefined ? { bodyBytes: Buffer.byteLength(spec.body) } : {}),
+    },
+    expectedStatus: row.expectedStatus,
+    assertions: [
+      `HTTP status equals ${row.expectedStatus}`,
+      ...(spec.compareBody ? ["response body SHA-256 matches baseline"] : []),
+    ],
+    failureReason: row.passed ? undefined : row.errorMessage ?? `expected HTTP ${row.expectedStatus}, received ${row.status > 0 ? `HTTP ${row.status}` : "no response"}`,
   };
 }
 
@@ -239,6 +252,9 @@ function makeRuntime(
         durationMs: 0,
         commandId: serviceCommandId,
         error,
+        failureReason: error,
+        request: { method: spec.method, path: spec.path },
+        assertions: [`HTTP status equals ${spec.expectedStatus ?? "expected"}`],
       })),
       serviceCommandId,
       error,
@@ -421,6 +437,7 @@ export class JavaSpringAdapter {
         build,
         tests,
         runtime,
+        setupDiagnostics: refResult.diagnostics ?? [],
         commands: commands.filter((command) => command.ref === refName),
         limitations: [],
         details: {
@@ -564,6 +581,7 @@ export class JavaSpringAdapter {
       routeEvidence,
       remediation,
       probeSpecs: specs,
+      diagnostics: summary.diagnostics ?? [],
     };
   }
 }

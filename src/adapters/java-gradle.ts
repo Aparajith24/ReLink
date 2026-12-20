@@ -8,10 +8,12 @@ import type {
   NormalizedConfig,
   ProbeSpec,
   RefRun,
+  SetupDiagnostic,
   TestFailure,
   TestOutcome,
 } from "../core/types.js";
 import { outcomeStatusFromExit } from "../core/policy.js";
+import { resolveSecretTemplates } from "../core/redaction.js";
 import { runRuntimeProbes } from "../core/runtime.js";
 import { analyzeJavaSources } from "../java-source-analyzer.js";
 
@@ -34,6 +36,48 @@ function readGradleFile(projectDir: string): string {
     if (fs.existsSync(file)) return fs.readFileSync(file, "utf8");
   }
   return "";
+}
+
+function walkGradleFiles(root: string): string[] {
+  const out: string[] = [];
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop()!;
+    if (depth > 8) continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if ([".git", "build", "target", "node_modules", ".gradle"].includes(entry.name)) continue;
+        stack.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+      } else if (entry.isFile() && (entry.name === "build.gradle" || entry.name === "build.gradle.kts")) {
+        out.push(path.join(dir, entry.name));
+      }
+    }
+  }
+  return out.sort();
+}
+
+function parseGradleFileDependencies(file: string): Map<string, GradleDependency> {
+  const deps = new Map<string, GradleDependency>();
+  let content = "";
+  try {
+    content = fs.readFileSync(file, "utf8");
+  } catch {
+    return deps;
+  }
+  const regex =
+    /(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly)\s*\(?\s*["']([^"'$:]+):([^"'$:]+):([^"'$:]+)["']/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(content)) !== null) {
+    const dep = { group: match[1], artifact: match[2], version: match[3] };
+    deps.set(`${dep.group}:${dep.artifact}`, dep);
+  }
+  return deps;
 }
 
 function parseGradleDependencies(projectDir: string): Map<string, GradleDependency> {
@@ -152,38 +196,26 @@ export class JavaGradleAdapter {
     baselineDir: string,
     candidateDir: string
   ): Promise<DependencyChange[]> {
-    const before = parseGradleDependencies(baselineDir);
-    const after = parseGradleDependencies(candidateDir);
     const changes: DependencyChange[] = [];
-    for (const [key, dep] of after) {
-      const old = before.get(key);
-      if (!old) {
-        changes.push({
-          ecosystem: "java-spring",
-          name: key,
-          from: "not declared",
-          to: dep.version,
-          kind: "gradle",
-        });
-      } else if (old.version !== dep.version) {
-        changes.push({
-          ecosystem: "java-spring",
-          name: key,
-          from: old.version,
-          to: dep.version,
-          kind: "gradle",
-        });
+    const beforeFiles = new Map(walkGradleFiles(baselineDir).map((file) => [path.relative(baselineDir, file).replace(/\\/g, "/"), file]));
+    const afterFiles = new Map(walkGradleFiles(candidateDir).map((file) => [path.relative(candidateDir, file).replace(/\\/g, "/"), file]));
+    const seen = new Set<string>();
+    const add = (change: DependencyChange) => {
+      const key = `${change.name}|${change.from}|${change.to}|${change.kind}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      changes.push(change);
+    };
+    for (const rel of new Set([...beforeFiles.keys(), ...afterFiles.keys()])) {
+      const before = beforeFiles.has(rel) ? parseGradleFileDependencies(beforeFiles.get(rel)!) : new Map<string, GradleDependency>();
+      const after = afterFiles.has(rel) ? parseGradleFileDependencies(afterFiles.get(rel)!) : new Map<string, GradleDependency>();
+      for (const [key, dep] of after) {
+        const old = before.get(key);
+        if (!old) add({ ecosystem: "java-spring", name: key, from: "not declared", to: dep.version, kind: `gradle:${rel}` });
+        else if (old.version !== dep.version) add({ ecosystem: "java-spring", name: key, from: old.version, to: dep.version, kind: `gradle:${rel}` });
       }
-    }
-    for (const [key, dep] of before) {
-      if (!after.has(key)) {
-        changes.push({
-          ecosystem: "java-spring",
-          name: key,
-          from: dep.version,
-          to: "removed",
-          kind: "gradle",
-        });
+      for (const [key, dep] of before) {
+        if (!after.has(key)) add({ ecosystem: "java-spring", name: key, from: dep.version, to: "removed", kind: `gradle:${rel}` });
       }
     }
     return changes;
@@ -191,6 +223,15 @@ export class JavaGradleAdapter {
 
   async verifyRef(ctx: AdapterContext): Promise<RefRun> {
     const { config, projectDir, env, refName, commitSha, gitRef } = ctx;
+    const secretValuesForCommands = ctx.secretValues ?? {};
+    const commandEnv = config.commands.env
+      ? Object.fromEntries(
+          Object.entries(config.commands.env).map(([key, value]) => [
+            key,
+            resolveSecretTemplates(value, secretValuesForCommands, `commands.env.${key}`),
+          ])
+        )
+      : undefined;
     const limitations: string[] = [
       env.mode === "docker"
         ? "Gradle verification runs build/test/runtime commands inside the configured Docker sandbox"
@@ -198,6 +239,7 @@ export class JavaGradleAdapter {
       "Gradle support performs manifest dependency diff, Gradle test XML parsing and source-configured/GET probes; it does not run Maven-style bytecode linkage or Gradle resolved dependency-graph diff yet",
     ];
     const checks: CheckOutcome[] = [];
+    const setupDiagnostics: SetupDiagnostic[] = [];
     const gradle = ["gradle", "--no-daemon", "--console=plain"];
 
     let setup: CheckOutcome | undefined;
@@ -207,6 +249,7 @@ export class JavaGradleAdapter {
         label: "gradle-setup",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       setup = {
@@ -220,6 +263,16 @@ export class JavaGradleAdapter {
         reason: run.result.ok ? undefined : run.result.error ?? "setup/fixture command failed",
       };
       checks.push(setup);
+      if (!run.result.ok) {
+        setupDiagnostics.push({
+          code: "GRADLE_SETUP_FAILED",
+          stage: "setup",
+          severity: "error",
+          message: run.result.error ?? "configured setup/fixture command failed",
+          ref: refName,
+          commandId: run.record.id,
+        });
+      }
     }
 
     let install: CheckOutcome | undefined;
@@ -240,6 +293,7 @@ export class JavaGradleAdapter {
           label: "gradle-install",
           ref: refName,
           commitSha,
+          ...(commandEnv ? { env: commandEnv } : {}),
           timeoutMs: config.timeoutMs,
         });
         install = {
@@ -287,6 +341,7 @@ export class JavaGradleAdapter {
         label: "gradle-build",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       build = {
@@ -335,6 +390,7 @@ export class JavaGradleAdapter {
         label: "gradle-test",
         ref: refName,
         commitSha,
+        ...(commandEnv ? { env: commandEnv } : {}),
         timeoutMs: config.timeoutMs,
       });
       const parsed = parseGradleTestReports(projectDir);
@@ -374,7 +430,26 @@ export class JavaGradleAdapter {
       command: config.runtime.command,
       commandSource: config.runtime.command ? "configured" : "missing",
     });
-    if (runtime.limitation) limitations.push(runtime.limitation);
+    if (runtime.limitation) {
+      limitations.push(runtime.limitation);
+      setupDiagnostics.push({
+        code: runtime.available ? "RUNTIME_PROBES_UNVERIFIED" : "RUNTIME_NOT_CONFIGURED",
+        stage: "runtime",
+        severity: "warning",
+        message: runtime.limitation,
+        ref: refName,
+      });
+    }
+    if (runtime.available && !runtime.started && runtime.error) {
+      setupDiagnostics.push({
+        code: "RUNTIME_START_FAILED",
+        stage: "runtime",
+        severity: "error",
+        message: runtime.error,
+        ref: refName,
+        commandId: runtime.serviceCommandId,
+      });
+    }
 
     return {
       refName,
@@ -385,6 +460,7 @@ export class JavaGradleAdapter {
       build,
       tests,
       runtime,
+      setupDiagnostics,
       commands: env.getCommands().filter((command) => command.ref === refName),
       limitations,
     };
