@@ -896,10 +896,17 @@ function parseRawExecution(
     }
     mode = cli.executor;
   }
+  let cliNetwork: DockerNetworkMode | undefined;
+  if (cli.network !== undefined) {
+    if (cli.network !== "none" && cli.network !== "registry") {
+      fail("--network must be none or registry");
+    }
+    cliNetwork = cli.network;
+  }
   const defaults: ExecutionConfigSnapshot = {
     mode,
     image: DEFAULT_IMAGES[ecosystem],
-    network: "none",
+    network: cliNetwork ?? "none",
     cpus: 2,
     memoryMb: 2048,
     pidsLimit: 256,
@@ -923,12 +930,7 @@ function parseRawExecution(
     if (network !== "none" && network !== "registry") fail("execution.network must be none or registry");
     execution.network = network as DockerNetworkMode;
   }
-  if (cli.network !== undefined) {
-    if (cli.network !== "none" && cli.network !== "registry") {
-      fail("--network must be none or registry");
-    }
-    execution.network = cli.network;
-  }
+  if (cliNetwork !== undefined) execution.network = cliNetwork;
   if (raw.cpus !== undefined) {
     if (typeof raw.cpus !== "number" || !Number.isFinite(raw.cpus) || raw.cpus <= 0 || raw.cpus > 64) {
       fail("execution.cpus must be a number > 0 and <= 64");

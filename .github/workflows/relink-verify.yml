@@ -53,6 +53,7 @@ jobs:
           candidate: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate }}
           comment: "false"
           network: registry
+          fail-on-unverified: "false"
 
       - name: Comment the report on the pull request
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository

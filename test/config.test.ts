@@ -241,6 +241,16 @@ describe("explicit configuration validation", () => {
     });
   });
 
+  test("applies CLI executor and network overrides when config omits execution", () => {
+    const root = fixture();
+    const configPath = writeConfig(path.join(root, "no-execution.json"), baseConfig());
+    const config = loadConfig({
+      cli: { configPath, executor: "docker", network: "registry" },
+    });
+    expect(config.execution.mode).toBe("docker");
+    expect(config.execution.network).toBe("registry");
+  });
+
   test("rejects unsafe execution settings and malformed limits", () => {
     const root = fixture();
     const cases: Array<[Record<string, unknown>, RegExp]> = [

@@ -683,11 +683,13 @@ jobs:
 ```
 
 The workflow in `.github/workflows/relink-verify.yml` triggers on dependency manifests/lockfiles.
-Requirements: `fetch-depth: 0`, a project toolchain/creds in the runner, and `pull-requests: write`
-for comments. The action installs Bun (default `1.4.4`), Java 21, Node 22 and Python 3. With the
-default `executor: docker`, the action builds the three sandbox images before verification; use
-`network: registry` (explicit opt-in) when package downloads are required, or `executor: local` for
-trusted runner-only execution.
+It sets `fail-on-unverified: "false"` for the bundled fixture because that project does not
+declare runtime probes; set it to `"true"` in your own workflow for a strict gate. Requirements:
+`fetch-depth: 0`, a project toolchain/creds in the runner, and `pull-requests: write` for comments
+(skipped for fork PRs where the token is read-only). The action installs Bun (default `1.4.4`),
+Java 21, Node 22 and Python 3. With the default `executor: docker`, the action builds the three
+sandbox images before verification; use `network: registry` (explicit opt-in) when package
+downloads are required, or `executor: local` for trusted runner-only execution.
 
 ### Maven plugin
 
