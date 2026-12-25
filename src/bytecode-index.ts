@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildSafeEnv } from "./core/executor.js";
 
 const ASM_VERSION = "9.7.1";
 const INDEXER_SOURCE = path.resolve(
@@ -77,7 +78,7 @@ function ensureAsmJar(): string {
     execFileSync(
       "mvn",
       ["dependency:get", `-Dartifact=org.ow2.asm:asm:${ASM_VERSION}`, "-q"],
-      { stdio: "pipe" }
+      { stdio: "pipe", env: buildSafeEnv(), timeout: 120_000 }
     );
   }
   return jar;
@@ -88,30 +89,37 @@ function ensureAsmJar(): string {
  * Returns parsed JSON; the index file lives only in a temp dir.
  */
 export function indexBytecode(inputs: string[]): BytecodeIndex {
+  if (inputs.length === 0) return { classes: [] };
   const asmJar = ensureAsmJar();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bp-index-"));
   const outFile = path.join(tmpDir, "index.json");
-
   try {
-    execFileSync("java", ["-cp", asmJar, INDEXER_SOURCE, "--out", outFile, ...inputs], {
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 64 * 1024 * 1024,
-    });
-  } catch (err) {
-    const stderr =
-      err && typeof err === "object" && "stderr" in err && err.stderr
-        ? String(err.stderr)
-        : "";
-    const stdout =
-      err && typeof err === "object" && "stdout" in err && err.stdout
-        ? String(err.stdout)
-        : "";
-    throw new Error(
-      `bytecode indexer failed: ${err instanceof Error ? err.message : String(err)} ${stderr} ${stdout}`.trim()
-    );
+    try {
+      execFileSync("java", ["-cp", asmJar, INDEXER_SOURCE, "--out", outFile, ...inputs], {
+        stdio: ["ignore", "pipe", "pipe"],
+        maxBuffer: 64 * 1024 * 1024,
+        env: buildSafeEnv(),
+        timeout: 120_000,
+      });
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && err.stderr
+          ? String(err.stderr)
+          : "";
+      const stdout =
+        err && typeof err === "object" && "stdout" in err && err.stdout
+          ? String(err.stdout)
+          : "";
+      throw new Error(
+        `bytecode indexer failed: ${err instanceof Error ? err.message : String(err)} ${stderr} ${stdout}`.trim()
+      );
+    }
+    return JSON.parse(fs.readFileSync(outFile, "utf8")) as BytecodeIndex;
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort temporary index cleanup.
+    }
   }
-
-  const raw = fs.readFileSync(outFile, "utf8");
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-  return JSON.parse(raw) as BytecodeIndex;
 }
