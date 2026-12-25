@@ -55,7 +55,7 @@ jobs:
           network: registry
 
       - name: Comment the report on the pull request
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v7
         with:
           script: |

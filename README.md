@@ -1,5 +1,7 @@
 # ReLink
 
+[![CI](https://github.com/Aparajith24/ReLink/actions/workflows/ci.yml/badge.svg)](https://github.com/Aparajith24/ReLink/actions/workflows/ci.yml)
+
 Relink checks whether a software update changes how your application behaves.
 
 It runs the old and new versions of your project, executes the build, tests and HTTP checks, and
@@ -551,7 +553,7 @@ Pre-existing baseline failures are recorded separately and never blamed on the c
 | Check | Result |
 | --- | --- |
 | `bun run typecheck` | Pass |
-| `bun run test` | **83 pass, 6 skip, 0 fail**; 538 `expect()` calls across 12 files; ~73s (6 Docker fixture tests skipped because the Docker daemon was unavailable on this run) |
+| `bun run test` | **89 pass, 0 skip, 0 fail**; 625 `expect()` calls across 12 files; ~150s (with Docker sandbox images built) |
 | `bun run build:npm` | Pass; bundled `dist/cli.js` (`0.52 MB`) |
 | `npm pack --dry-run` | Pass; 6 files, 138.1 kB tarball |
 | `mvn -q -f maven-plugin/pom.xml package -DskipTests` | Pass |
