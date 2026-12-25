@@ -557,6 +557,10 @@ Pre-existing baseline failures are recorded separately and never blamed on the c
 | `bun run build:npm` | Pass; bundled `dist/cli.js` (`0.52 MB`) |
 | `npm pack --dry-run` | Pass; 6 files, 138.1 kB tarball |
 | `mvn -q -f maven-plugin/pom.xml package -DskipTests` | Pass |
+| Hosted GitHub CI (`.github/workflows/ci.yml`) | Pass; tests, build, npm pack and Maven plugin build on Ubuntu |
+| Hosted ReLink Action workflow (`workflow_dispatch`) | Pass; tests `1/1` passed on both refs, policy `UNVERIFIED` without configured runtime probes, report/evidence artifacts uploaded |
+| Maven plugin end-to-end | Pass; `relink:0.1.0:verify` ran the CLI against `java-service` and wrote reports |
+| Fresh clone verification | Pass; `bun install`, `bun run demo` produced the expected `REGRESSION` (`200 → 500 → 200`) |
 
 The test files cover config/validation, state transitions, policy/classification, evidence and
 behavior graph, probe derivation, semantic assertions, response normalization, repeated probes,
@@ -669,7 +673,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
       - uses: Aparajith24/ReLink/action@main
         with:
@@ -759,9 +763,11 @@ service is implemented.
 - Not supported yet: React/Playwright browser flows, React Native/Flutter, deep FastAPI/Django
   model support, Gradle resolved-dependency/bytecode-linkage depth, real Spring Boot DB/auth
   fixture orchestration, and lockfile transitive diffs.
-- The GitHub Action/Maven plugin have not been exercised in a live hosted CI environment as part
-  of this repository's tests. Both support an explicit config path so project runtime commands,
-  readiness checks, probes and secret references are used instead of auto-detected defaults.
+- The GitHub Action, contributor CI and Maven plugin have been exercised in hosted/end-to-end
+  runs. The bundled fixture workflow accepts `UNVERIFIED` when no runtime probes are configured;
+  configure `runtime.command` and probes (or a `config` path) for strict verification gates.
+  Fork PR comments are skipped when the token is read-only; use a trusted token or local reviewer
+  workflow for comment updates on forks.
 - Maven runtime commands configured via `runtime.command` use the staged lifecycle; without one,
   Maven falls back to legacy auto-detected JVM boot and does not record the same stage model.
 - Maven deep verification uses configured `commands.build`/`commands.test` when supplied, otherwise
