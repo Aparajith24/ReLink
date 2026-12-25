@@ -1,0 +1,316 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import path from "node:path";
+import { loadConfig, loadConfigs } from "../src/core/config.js";
+import { runVerification } from "../src/core/engine.js";
+import {
+  checkout,
+  commitFiles,
+  createBranch,
+  initGitRepo,
+  makeTempDir,
+  readJson,
+  removeDir,
+  worktreeCount,
+  writeConfig,
+} from "./helpers.js";
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length > 0) removeDir(tempDirs.pop()!);
+});
+
+function tempDir(prefix: string): string {
+  const dir = makeTempDir(prefix);
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe("monorepo / per-service configuration", () => {
+  test("loads services and runs per-service setup, commands, runtime ports, probes and outputs", async () => {
+    const root = tempDir("relink-monorepo-");
+    const repo = path.join(root, "monorepo");
+    initGitRepo(
+      repo,
+      {
+        "services/web/package.json": JSON.stringify({
+          name: "web",
+          version: "1.0.0",
+          type: "module",
+          dependencies: { "invoice-format": "1.0.0" },
+        }),
+        "services/web/server.js": `import http from "node:http";
+const port = Number(process.env.PORT ?? "0");
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200); res.end('{"ok":true}'); return; }
+  if (req.url === "/api/format") { res.writeHead(200); res.end('{"ok":"node"}'); return; }
+  res.writeHead(404); res.end("not found");
+});
+server.listen(port, "127.0.0.1");
+`,
+        "services/web/test/smoke.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.ok(true));`,
+        "services/web/.gitkeep": "",
+        "services/api/requirements.txt": "invoice-format==1.0.0\n",
+        "services/api/app.py": `import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{"ok":true}'); return
+        if self.path == "/api/format":
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{"ok":"python"}'); return
+        self.send_response(404); self.end_headers(); self.wfile.write(b"not found")
+    def log_message(self, *args):
+        pass
+if __name__ == "__main__":
+    ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("PORT", "8000"))), Handler).serve_forever()
+`,
+        "services/api/tests/test_smoke.py": `import unittest\nclass Smoke(unittest.TestCase):\n    def test_smoke(self):\n        self.assertTrue(True)\n`,
+      },
+      "monorepo baseline"
+    );
+    createBranch(repo, "upgrade");
+    commitFiles(
+      repo,
+      {
+        "services/web/package.json": JSON.stringify({
+          name: "web",
+          version: "1.0.0",
+          type: "module",
+          dependencies: { "invoice-format": "2.0.0" },
+        }),
+        "services/api/requirements.txt": "invoice-format==2.0.0\n",
+        "CHANGELOG.txt": "upgrade\n",
+      },
+      "upgrade dependencies"
+    );
+    checkout(repo, "main");
+
+    const configPath = writeConfig(path.join(root, "relink.config.json"), {
+      version: 1,
+      repo: "monorepo",
+      base: "main",
+      candidate: "upgrade",
+      execution: { mode: "local" },
+      outputs: {
+        report: "out/report.md",
+        summary: "out/summary.json",
+        evidence: "out/evidence.json",
+        artifactsDir: "out/artifacts",
+      },
+      services: [
+        {
+          name: "web",
+          project: "services/web",
+          ecosystem: "node",
+          commands: {
+            install: [],
+            setup: ["node", "-e", "require('node:fs').writeFileSync('service-setup.txt','web')"],
+            build: ["node", "--check", "server.js"],
+            test: ["node", "--test", "test/smoke.test.mjs"],
+          },
+          runtime: {
+            command: ["node", "server.js"],
+            readyPath: "/health",
+            port: 4300,
+            startupTimeoutMs: 5000,
+            probeTimeoutMs: 2000,
+          },
+          probes: [
+            { name: "health", method: "GET", path: "/health" },
+            { name: "format", method: "GET", path: "/api/format" },
+          ],
+          verification: { requireRuntimeProbes: true },
+        },
+        {
+          name: "api",
+          project: "services/api",
+          ecosystem: "python",
+          commands: {
+            install: [],
+            setup: ["python3", "-c", "open('service-setup.txt','w').write('python')"],
+            build: ["python3", "-m", "compileall", "-q", "."],
+            test: ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+          },
+          runtime: {
+            command: ["python3", "app.py"],
+            readyPath: "/health",
+            port: 4301,
+            startupTimeoutMs: 5000,
+            probeTimeoutMs: 2000,
+          },
+          probes: [
+            { name: "health", method: "GET", path: "/health" },
+            { name: "format", method: "GET", path: "/api/format" },
+          ],
+          verification: { requireRuntimeProbes: true },
+        },
+      ],
+    });
+    const configs = loadConfigs({ cli: { configPath }, cwd: root });
+    expect(configs.map((config) => config.serviceName)).toEqual(["web", "api"]);
+
+    const web = await runVerification({ config: configs[0], mode: "real" });
+    const api = await runVerification({ config: configs[1], mode: "real" });
+    expect(web.evidence.serviceName).toBe("web");
+    expect(api.evidence.serviceName).toBe("api");
+    expect(web.evidence.policy.decision).toBe("VERIFIED");
+    expect(api.evidence.policy.decision).toBe("VERIFIED");
+    expect(web.evidence.commands.some((command) => command.label === "node-setup")).toBe(true);
+    expect(api.evidence.commands.some((command) => command.label === "python-setup")).toBe(true);
+    expect(web.evidence.commands.find((command) => command.label === "node-setup")?.ref).toBe("baseline");
+    expect(fs.existsSync(path.join(root, "out/report.web.md"))).toBe(true);
+    expect(fs.existsSync(path.join(root, "out/report.api.md"))).toBe(true);
+    const webEvidence = readJson<{ serviceName: string; policy: { decision: string } }>(path.join(root, "out/evidence.web.json"));
+    expect(webEvidence.serviceName).toBe("web");
+    expect(fs.existsSync(path.join(root, "out/artifacts/web"))).toBe(true);
+    expect(fs.existsSync(path.join(root, "out/artifacts/api"))).toBe(true);
+    expect(worktreeCount(repo)).toBe(1);
+  }, 60_000);
+});
+
+describe("secret handling", () => {
+  test("fails before creating worktrees when a referenced secret is missing", async () => {
+    const root = tempDir("relink-secret-missing-");
+    const repo = path.join(root, "repo");
+    initGitRepo(repo, { "package.json": JSON.stringify({ name: "secret-app", version: "1.0.0" }) }, "baseline");
+    createBranch(repo, "upgrade");
+    commitFiles(repo, { "CHANGELOG.txt": "upgrade\n" }, "upgrade");
+    checkout(repo, "main");
+    const configPath = writeConfig(path.join(root, "config.json"), {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      candidate: "upgrade",
+      execution: { mode: "local" },
+      secrets: { API_TOKEN: { fromEnv: "RELINK_NOT_SET_SECRET_FOR_TEST" } },
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        env: { API_TOKEN: "${secret:API_TOKEN}" },
+      },
+      outputs: { report: "out/report.md", summary: "out/summary.json", evidence: "out/evidence.json", artifactsDir: "out/artifacts" },
+    });
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    await expect(
+      runVerification({ config, mode: "real", hostEnv: {} })
+    ).rejects.toThrow(/required secret API_TOKEN is not set/);
+    expect(worktreeCount(repo)).toBe(1);
+  }, 60_000);
+
+  test("redacts resolved secrets from local logs, evidence and reports", async () => {
+    const root = tempDir("relink-secret-redact-");
+    const repo = path.join(root, "repo");
+    initGitRepo(
+      repo,
+      {
+        "package.json": JSON.stringify({ name: "secret-app", version: "1.0.0", type: "module" }),
+        "server.js": `import http from "node:http";
+const token = process.env.API_TOKEN ?? "";
+console.log("token=" + token);
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
+  res.writeHead(404); res.end(token ? "token-present" : "missing-token");
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`,
+        "test/smoke.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.ok(true));`,
+      },
+      "baseline"
+    );
+    createBranch(repo, "upgrade");
+    commitFiles(repo, { "CHANGELOG.txt": "upgrade\n" }, "upgrade");
+    checkout(repo, "main");
+    const token = "local-secret-token-1234567890";
+    const configPath = writeConfig(path.join(root, "config.json"), {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      candidate: "upgrade",
+      execution: { mode: "local" },
+      secrets: { API_TOKEN: { fromEnv: "RELINK_LOCAL_TEST_TOKEN" } },
+      commands: { install: [], build: ["node", "--check", "server.js"], test: ["node", "--test", "test/smoke.test.mjs"] },
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        startupTimeoutMs: 5000,
+        probeTimeoutMs: 2000,
+        env: { API_TOKEN: "${secret:API_TOKEN}" },
+      },
+      probes: [{ name: "health", method: "GET", path: "/health" }],
+      verification: { requireRuntimeProbes: true },
+      outputs: { report: "out/report.md", summary: "out/summary.json", evidence: "out/evidence.json", artifactsDir: "out/artifacts" },
+    });
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    const result = await runVerification({
+      config,
+      mode: "real",
+      hostEnv: { ...process.env, RELINK_LOCAL_TEST_TOKEN: token },
+    });
+    expect(result.evidence.policy.decision).toBe("VERIFIED");
+    expect(result.evidence.config.runtime.env.API_TOKEN).toBe("${secret:API_TOKEN}");
+    expect(JSON.stringify(result.evidence)).not.toContain(token);
+    expect(result.reportMarkdown).not.toContain(token);
+    for (const command of result.evidence.commands) {
+      if (!command.logArtifact) continue;
+      const log = fs.readFileSync(command.logArtifact, "utf8");
+      expect(log).not.toContain(token);
+      if (command.label.includes("runtime-start")) expect(log).toContain("[REDACTED]");
+    }
+  }, 60_000);
+});
+
+describe("pre-existing failures", () => {
+  test("labels baseline failures separately and never attributes them to the candidate", async () => {
+    const root = tempDir("relink-preexisting-");
+    const repo = path.join(root, "repo");
+    initGitRepo(
+      repo,
+      {
+        "package.json": JSON.stringify({ name: "preexisting-app", version: "1.0.0", type: "module" }),
+        "server.js": `import http from "node:http";
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
+  res.writeHead(404); res.end("not found");
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`,
+        "test/broken.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("pre-existing failing test", () => assert.equal(1, 2));`,
+      },
+      "baseline"
+    );
+    createBranch(repo, "upgrade");
+    commitFiles(repo, { "package.json": JSON.stringify({ name: "preexisting-app", version: "2.0.0", type: "module" }) }, "upgrade");
+    checkout(repo, "main");
+    const configPath = writeConfig(path.join(root, "config.json"), {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      candidate: "upgrade",
+      execution: { mode: "local" },
+      commands: {
+        install: [],
+        build: ["node", "--check", "server.js"],
+        test: ["node", "--test", "test/broken.test.mjs"],
+      },
+      runtime: { command: ["node", "server.js"], readyPath: "/health", startupTimeoutMs: 5000, probeTimeoutMs: 2000 },
+      probes: [{ name: "health", method: "GET", path: "/health" }],
+      verification: { requireRuntimeProbes: true },
+      outputs: { report: "out/report.md", summary: "out/summary.json", evidence: "out/evidence.json", artifactsDir: "out/artifacts" },
+    });
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    const result = await runVerification({ config, mode: "real" });
+    expect(result.evidence.regressions).toHaveLength(0);
+    expect(result.evidence.policy.decision).not.toBe("REGRESSION");
+    expect(result.evidence.policy.decision).not.toBe("VERIFIED");
+    expect(result.evidence.preExistingFailures.length).toBeGreaterThan(0);
+    expect(result.evidence.tests.find((entry) => entry.ref === "baseline")?.status).toBe("FAIL");
+    expect(result.evidence.tests.find((entry) => entry.ref === "candidate")?.status).toBe("FAIL");
+  }, 60_000);
+});
