@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       project:
-        description: Maven project path
+        description: Project path inside the repository
         required: false
         default: java-service
       base:
@@ -17,6 +17,20 @@ on:
   pull_request:
     paths:
       - "**/pom.xml"
+      - "**/package.json"
+      - "**/package-lock.json"
+      - "**/pnpm-lock.yaml"
+      - "**/yarn.lock"
+      - "**/bun.lock"
+      - "**/bun.lockb"
+      - "**/requirements*.txt"
+      - "**/pyproject.toml"
+      - "**/poetry.lock"
+      - "**/uv.lock"
+      - "**/setup.py"
+      - "**/setup.cfg"
+      - "**/Pipfile"
+      - "**/Pipfile.lock"
 
 permissions:
   contents: read
@@ -26,7 +40,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -38,10 +52,12 @@ jobs:
           base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.base }}
           candidate: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate }}
           comment: "false"
+          network: registry
+          fail-on-unverified: "false"
 
       - name: Comment the report on the pull request
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');

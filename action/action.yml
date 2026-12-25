@@ -1,8 +1,12 @@
 name: ReLink upgrade verification
 description: Verifies a dependency-upgrade ref against its baseline, comments the matrix on the PR, and can fail the job on a runtime regression
 inputs:
+  config:
+    description: Optional path to relink.config.json relative to the repository root
+    required: false
+    default: ""
   project:
-    description: Path to the Maven project inside the repository
+    description: Project path inside the repository (Maven, Node or Python); ignored when config selects one
     required: false
     default: "."
   base:
@@ -21,9 +25,21 @@ inputs:
     required: false
     default: relink-summary.json
   fail-on-regression:
-    description: Fail the step when a regression is detected
+    description: Fail the step when a candidate-only regression is detected
     required: false
     default: "true"
+  fail-on-unverified:
+    description: Fail the step unless the policy decision is VERIFIED (includes UNVERIFIED and INCONCLUSIVE)
+    required: false
+    default: "true"
+  executor:
+    description: Execution mode (docker default, or local as explicit unsandboxed opt-in)
+    required: false
+    default: "docker"
+  network:
+    description: Docker network mode (none default, or registry bridge opt-in for package downloads)
+    required: false
+    default: "none"
   comment:
     description: Post or update a pull-request comment with the report
     required: false
@@ -37,7 +53,13 @@ inputs:
     default: "21"
   bun-version:
     required: false
-    default: "1.1.14"
+    default: "1.4.4"
+  node-version:
+    required: false
+    default: "22"
+  python-version:
+    required: false
+    default: "3.x"
 outputs:
   report:
     description: Absolute path to the markdown report
@@ -45,14 +67,23 @@ outputs:
   regressions:
     description: Number of detected regressions
     value: ${{ steps.verify.outputs.regressions }}
+  evidence:
+    description: Absolute path to the structured evidence JSON
+    value: ${{ steps.verify.outputs.evidence }}
 runs:
   using: composite
   steps:
-    - uses: actions/setup-java@v4
+    - uses: actions/setup-java@v6
       with:
         distribution: temurin
         java-version: ${{ inputs.java-version }}
         cache: maven
+    - uses: actions/setup-node@v7
+      with:
+        node-version: ${{ inputs.node-version }}
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
     - uses: oven-sh/setup-bun@v2
       with:
         bun-version: ${{ inputs.bun-version }}
@@ -64,42 +95,65 @@ runs:
         cd "$GITHUB_ACTION_PATH/.."
         bun install --frozen-lockfile
 
+    - name: Build sandbox images
+      if: ${{ inputs.executor == 'docker' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_ACTION_PATH/.."
+        bash scripts/build-docker.sh
+
     - name: Verify upgrade
       id: verify
       shell: bash
       env:
         RELINK_HOME: ${{ github.action_path }}/..
         WORKSPACE: ${{ github.workspace }}
+        CONFIG: ${{ inputs.config }}
         PROJECT: ${{ inputs.project }}
         BASE: ${{ inputs.base }}
         CANDIDATE: ${{ inputs.candidate }}
         OUT: ${{ inputs.out }}
         SUMMARY: ${{ inputs.json }}
         FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+        FAIL_ON_UNVERIFIED: ${{ inputs.fail-on-unverified }}
+        EXECUTOR: ${{ inputs.executor }}
+        NETWORK: ${{ inputs.network }}
       run: |
         set -u
         OUT_PATH="$WORKSPACE/$OUT"
         SUMMARY_PATH="$WORKSPACE/$SUMMARY"
+        EVIDENCE_PATH="$WORKSPACE/relink-evidence.json"
         cd "$RELINK_HOME"
-        args=(--repo "$WORKSPACE" --project "$PROJECT" --base "$BASE" --candidate "$CANDIDATE" --out "$OUT_PATH" --json "$SUMMARY_PATH")
+        args=(--repo "$WORKSPACE" --base "$BASE" --candidate "$CANDIDATE" --out "$OUT_PATH" --json "$SUMMARY_PATH" --evidence "$EVIDENCE_PATH" --executor "$EXECUTOR" --network "$NETWORK")
+        if [ -n "$CONFIG" ]; then
+          args+=(--config "$WORKSPACE/$CONFIG")
+        else
+          args+=(--project "$PROJECT")
+        fi
         if [ "$FAIL_ON_REGRESSION" = "true" ]; then
           args+=(--fail-on-regression)
         fi
+        if [ "$FAIL_ON_UNVERIFIED" = "true" ]; then
+          args+=(--fail-on-unverified)
+        fi
         bun run src/cli.ts "${args[@]}"
         echo "report=$OUT_PATH" >> "$GITHUB_OUTPUT"
+        echo "evidence=$EVIDENCE_PATH" >> "$GITHUB_OUTPUT"
         if [ -f "$SUMMARY_PATH" ]; then
           echo "regressions=$(jq -r '.regressions | length' "$SUMMARY_PATH")" >> "$GITHUB_OUTPUT"
         else
           echo "regressions=0" >> "$GITHUB_OUTPUT"
         fi
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       if: always()
       with:
         name: relink-report
         path: |
           ${{ github.workspace }}/${{ inputs.out }}
           ${{ github.workspace }}/${{ inputs.json }}
+          ${{ github.workspace }}/relink-evidence.json
         if-no-files-found: warn
 
     - name: Comment the report on the pull request

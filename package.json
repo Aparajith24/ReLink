@@ -1,17 +1,20 @@
 {
-  "name": "relink",
+  "name": "relink-cli",
   "version": "0.1.0",
-  "description": "ReLink \u2014 verified dependency upgrades for Java/Maven services",
+  "description": "ReLink — independent baseline/candidate verification for dependency upgrades in JavaScript/TypeScript, Python and Java/Spring",
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "verify": "bun run src/cli.ts",
-    "fixtures:setup": "bash scripts/setup-fixtures.sh",
-    "benchmark:setup": "bash scripts/benchmark-setup.sh",
-    "benchmark": "bun run scripts/benchmark-v2.ts",
-    "benchmark:report": "bun run scripts/report-v2.ts",
+    "demo": "bun run src/cli.ts --demo --executor local",
+    "test": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/history.test.ts test/pipeline.test.ts test/services.test.ts test/docker.test.ts test/discovery.test.ts test/smoke.test.ts test/ai-config.test.ts test/integration.test.ts",
     "relink": "bun run src/cli.ts",
     "build:npm": "bun build src/cli.ts --target=node --format=esm --outfile=dist/cli.js && node scripts/postbuild-npm.mjs",
-    "prepack": "bun run build:npm"
+    "prepack": "bun run build:npm",
+    "docker:build": "bash scripts/build-docker.sh",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/history.test.ts test/pipeline.test.ts test/services.test.ts test/discovery.test.ts test/smoke.test.ts test/ai-config.test.ts",
+    "check": "bun run typecheck && bun run test"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -23,7 +26,30 @@
   "files": [
     "dist",
     "tools",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aparajith24/ReLink.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Aparajith24/ReLink/security/advisories/new"
+  },
+  "homepage": "https://github.com/Aparajith24/ReLink",
+  "keywords": [
+    "relink",
+    "dependency-upgrade",
+    "security-remediation",
+    "verification",
+    "regression",
+    "java",
+    "maven",
+    "spring",
+    "node",
+    "typescript",
+    "python"
   ],
   "engines": {
     "node": ">=18"
