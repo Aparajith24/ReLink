@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { planConfigWithAI, serializeAIConfigAudit } from "./core/ai-config.js";
 import {
   ConfigError,
@@ -9,6 +10,7 @@ import {
 } from "./core/config.js";
 import { createEphemeralDemoGitRepo } from "./core/demo.js";
 import { runVerification } from "./core/engine.js";
+import { classifyBlockerMessages } from "./core/failure-reasons.js";
 import { GitValidationError } from "./core/git.js";
 import { buildVerificationPlan } from "./core/plan.js";
 import { buildAutoConfig, discoverRepository, DiscoveryError } from "./core/repo-discovery.js";
@@ -82,7 +84,16 @@ function demoCli(cli: CliOptions): { cli: CliOptions; repo: string } {
   if (cli.configPath) {
     throw new ConfigError("--demo cannot be combined with --config");
   }
-  const sourceProject = path.resolve(process.cwd(), cli.project ?? "java-service");
+  const localProject = path.resolve(process.cwd(), cli.project ?? "java-service");
+  const bundledProject = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "java-service"
+  );
+  const sourceProject =
+    cli.project || fs.existsSync(path.join(localProject, "pom.xml"))
+      ? localProject
+      : bundledProject;
   const repo = createEphemeralDemoGitRepo(sourceProject);
   const base = cli.base ?? "main";
   const candidate = cli.candidate ?? "snyk/upgrade-snakeyaml-2.2";
@@ -149,8 +160,15 @@ function externalDiscoveryBlockers(blockers: string[]): string[] {
 }
 
 function printDiscoveryBlockers(blockers: string[]): void {
-  for (const blocker of blockers) {
-    console.error(`Discovery blocker: ${blocker}`);
+  const reasons = classifyBlockerMessages(blockers);
+  if (reasons.length === 0) {
+    for (const blocker of blockers) console.error(`Discovery blocker: ${blocker}`);
+    return;
+  }
+  for (const reason of reasons) {
+    console.error(`Discovery blocker [${reason.code}]: ${reason.summary}`);
+    if (reason.detail && reason.detail !== reason.summary) console.error(`  Detail: ${reason.detail}`);
+    for (const guidance of reason.guidance) console.error(`  Fix: ${guidance}`);
   }
 }
 
@@ -211,6 +229,7 @@ function runDiscovery(cli: CliOptions): void {
         ...(plan ? { plan } : {}),
         warnings,
         blockers: discovered.blockers,
+        failureReasons: discovered.failureReasons ?? classifyBlockerMessages(discovered.blockers),
       },
       null,
       2

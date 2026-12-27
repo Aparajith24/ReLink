@@ -3,6 +3,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { ArtifactStore } from "./artifacts.js";
 import { createExecutionEnvironment, resolveSecretValues } from "./engine.js";
+import {
+  classifyBlockerMessage,
+  classifyDiagnostics,
+  classifyProbeExecutions,
+  classifyStartFailureText,
+} from "./failure-reasons.js";
 import { LocalExecutionEnvironment, type ExecutionEnvironment } from "./executor.js";
 import { createWorktree, resolveCommit, validateGitRepository, type WorktreeHandle } from "./git.js";
 import { listSecretReferences, resolveSecretTemplates } from "./redaction.js";
@@ -12,6 +18,7 @@ import type {
   AdapterContext,
   CommandRecord,
   EcosystemId,
+  FailureReason,
   LifecycleStage,
   NormalizedConfig,
   ProbeExecution,
@@ -50,6 +57,7 @@ export interface SmokeResult {
   phases: SmokePhase[];
   commands: CommandRecord[];
   diagnostics: SetupDiagnostic[];
+  failureReasons: FailureReason[];
   probes: ProbeExecution[];
   probeSpecs: ProbeSpec[];
   runtimeStages: LifecycleStage[];
@@ -258,6 +266,36 @@ export async function runSmokeVerification(options: SmokeOptions): Promise<Smoke
   const finish = (status: SmokeStatus): SmokeResult => {
     finalStatus = status;
     const endedMs = Date.now();
+    const failureReasons: FailureReason[] = [
+      ...classifyDiagnostics(diagnostics),
+      ...classifyProbeExecutions(probes),
+    ];
+    for (const phase of phases) {
+      if (phase.status !== "FAIL") continue;
+      let reason: FailureReason | undefined;
+      if (phase.name === "runtime") {
+        reason = classifyStartFailureText(phase.message ?? "runtime failed", {
+          ref: "candidate",
+          stage: "runtime",
+          commandId: phase.commandId,
+        });
+      } else if (phase.name === "probe") {
+        reason = classifyBlockerMessage(`PROBE_EXECUTION_FAILED: ${phase.message ?? "smoke probe failed"}`, {
+          ref: "candidate",
+          stage: "probe",
+          commandId: phase.commandId,
+        });
+      } else if (phase.name !== "worktree") {
+        reason = classifyBlockerMessage(`${phase.name.toUpperCase()}_FAILED: ${phase.message ?? `${phase.name} failed`}`, {
+          ref: "candidate",
+          stage: phase.name,
+          commandId: phase.commandId,
+        });
+      }
+      if (reason && !failureReasons.some((item) => item.code === reason!.code && item.detail === reason!.detail)) {
+        failureReasons.push(reason);
+      }
+    }
     const result: SmokeResult = {
       schemaVersion: "relink.smoke.v1",
       runId,
@@ -277,6 +315,7 @@ export async function runSmokeVerification(options: SmokeOptions): Promise<Smoke
       phases,
       commands: commands.length > 0 ? commands : env?.getCommands() ?? [],
       diagnostics,
+      failureReasons,
       probes,
       probeSpecs: config.probes,
       runtimeStages,
@@ -578,6 +617,15 @@ export function formatSmokeReport(result: SmokeResult): string {
     lines.push("");
     for (const diagnostic of result.diagnostics) {
       lines.push(`- **${diagnostic.code}** (${diagnostic.severity}): ${diagnostic.message}`);
+    }
+  }
+  if (result.failureReasons.length > 0) {
+    lines.push("");
+    lines.push("## Failure reasons");
+    lines.push("");
+    for (const reason of result.failureReasons) {
+      lines.push(`- **${reason.code}**: ${reason.summary} — ${reason.detail}`);
+      for (const guidance of reason.guidance) lines.push(`  - Fix: ${guidance}`);
     }
   }
   if (result.aiPlan) {
