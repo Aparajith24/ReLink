@@ -1,4 +1,5 @@
 import { classifyFailures } from "./classification.js";
+import { deriveFailureReasons } from "./failure-reasons.js";
 import type {
   CheckCoverage,
   CheckStatus,
@@ -730,6 +731,14 @@ export function evaluatePolicy(input: PolicyInput): PolicyEvaluation {
     diagnostics: input.diagnostics,
     config,
   });
+  const failureReasons = deriveFailureReasons({
+    baseline,
+    candidate,
+    remediated,
+    diagnostics: input.diagnostics,
+    probeComparisons: probeResult.comparisons,
+    config,
+  });
   const policy: PolicyDecisionRecord = {
     decision,
     reasons: Array.from(new Set(reasons)),
@@ -737,6 +746,7 @@ export function evaluatePolicy(input: PolicyInput): PolicyEvaluation {
     regressions: uniqueRegressions,
     preExistingFailures: Array.from(new Set(coverageResult.preExisting)),
     classifications,
+    failureReasons,
   };
 
   return {

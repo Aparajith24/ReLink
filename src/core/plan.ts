@@ -22,6 +22,7 @@ import {
 } from "../maven-pom-dependencies.js";
 import { deriveNodeProbes, derivePythonProbes } from "../adapters/probes.js";
 import { analyzeJavaSources } from "../java-source-analyzer.js";
+import { classifyBlockerMessages } from "./failure-reasons.js";
 
 function nodeProjectFiles(projectDir: string): string[] {
   return collectNodePackageManifests(projectDir).map((entry) => entry.relativePath).sort();
@@ -295,6 +296,7 @@ export function buildVerificationPlan(config: NormalizedConfig): VerificationPla
     runtime.command && runtime.command.length > 0
       ? "config"
       : "missing";
+  const uniqueBlockers = Array.from(new Set(blockers));
 
   return {
     schemaVersion: "relink.plan.v1",
@@ -324,6 +326,9 @@ export function buildVerificationPlan(config: NormalizedConfig): VerificationPla
         ...(runtimeDependencies.length > 0
           ? [`dependencies: ${runtimeDependencies.map((dep) => dep.name).join(", ")}`]
           : []),
+        ...(runtime.preStart && runtime.preStart.length > 0
+          ? [`preStart commands: ${runtime.preStart.map((argv) => argv.join(" ")).join("; ")}`]
+          : []),
       ],
     },
     healthChecks: [
@@ -333,6 +338,7 @@ export function buildVerificationPlan(config: NormalizedConfig): VerificationPla
     availableProbes: probes,
     missingConfiguration: Array.from(new Set(missingConfiguration)),
     expectedCoverage,
-    blockers: Array.from(new Set(blockers)),
+    blockers: uniqueBlockers,
+    failureReasons: classifyBlockerMessages(uniqueBlockers),
   };
 }

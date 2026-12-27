@@ -46,6 +46,37 @@ export interface FailureClassification {
   commandId?: string | null;
 }
 
+/** Machine-readable reason explaining why a check/repository could not be verified. */
+export type FailureReasonCode =
+  | "MISSING_ENVIRONMENT_VARIABLE"
+  | "DATABASE_UNAVAILABLE"
+  | "EXTERNAL_SERVICE_UNAVAILABLE"
+  | "UNSUPPORTED_FRAMEWORK"
+  | "APPLICATION_FAILED_TO_START"
+  | "ROUTE_DISCOVERY_FAILED"
+  | "PROBE_EXECUTION_FAILED"
+  | "DEPENDENCY_INSTALL_FAILED"
+  | "BUILD_FAILED"
+  | "TEST_FAILED"
+  | "CANDIDATE_REGRESSION"
+  | "TOOL_FAILURE"
+  | "ENVIRONMENT_FAILURE"
+  | "SECURITY_UNRESOLVED"
+  | "UNVERIFIED";
+
+export interface FailureReason {
+  code: FailureReasonCode;
+  category: FailureCategory;
+  check: string;
+  summary: string;
+  detail: string;
+  guidance: string[];
+  ref?: RefName;
+  stage?: string;
+  commandId?: string | null;
+  rawCode?: string;
+}
+
 export interface SetupDiagnostic {
   code: string;
   stage: "plan" | "git" | "environment" | "install" | "setup" | "build" | "test" | "runtime" | "cleanup";
@@ -334,6 +365,7 @@ export interface PolicyDecisionRecord {
   regressions: Regression[];
   preExistingFailures: string[];
   classifications?: FailureClassification[];
+  failureReasons?: FailureReason[];
 }
 
 export interface StateTransition {
@@ -625,6 +657,8 @@ export interface RuntimeConfigSnapshot {
   probeTimeoutMs: number;
   env: Record<string, string>;
   dependencies?: RuntimeDependencyConfig[];
+  /** Commands run inside the sandbox after dependencies are ready and before the app starts (for migrations/seeds). */
+  preStart?: string[][];
 }
 
 export interface VerificationPlan {
@@ -660,6 +694,7 @@ export interface VerificationPlan {
   missingConfiguration: string[];
   expectedCoverage: string[];
   blockers: string[];
+  failureReasons?: FailureReason[];
 }
 
 export interface JavaConfigSnapshot {
