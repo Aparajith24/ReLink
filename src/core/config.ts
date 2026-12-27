@@ -188,6 +188,12 @@ function expectStringArray(value: unknown, field: string, allowEmpty = false): s
   return [...value];
 }
 
+function validateCommandList(value: unknown, field: string): string[][] {
+  if (!Array.isArray(value)) fail(`${field} must be an array of commands`);
+  if (value.length > 10) fail(`${field} supports at most 10 commands`);
+  return value.map((item, index) => validateCommand(item, `${field}[${index}]`));
+}
+
 function validateCommand(value: unknown, field: string, allowEmpty = false): string[] {
   const argv = expectStringArray(value, field, allowEmpty);
   if (argv.length === 0) return [];
@@ -738,6 +744,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   probeTimeoutMs: number;
   env: Record<string, string>;
   dependencies?: RuntimeDependencyConfig[];
+  preStart?: string[][];
 } {
   const runtime: {
     command?: string[];
@@ -749,6 +756,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
     probeTimeoutMs: number;
     env: Record<string, string>;
     dependencies?: RuntimeDependencyConfig[];
+    preStart?: string[][];
   } = {
     portEnv: "PORT",
     readyPath: "/",
@@ -759,7 +767,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   if (!raw) return runtime;
   rejectUnknownKeys(
     raw,
-    ["command", "port", "portEnv", "readyPath", "readiness", "startupTimeoutMs", "probeTimeoutMs", "env", "dependencies"],
+    ["command", "port", "portEnv", "readyPath", "readiness", "startupTimeoutMs", "probeTimeoutMs", "env", "dependencies", "preStart"],
     "runtime"
   );
   if (raw.command !== undefined) runtime.command = validateCommand(raw.command, "runtime.command");
@@ -799,6 +807,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   if (raw.dependencies !== undefined) {
     runtime.dependencies = validateRuntimeDependencies(raw.dependencies, "runtime.dependencies");
   }
+  if (raw.preStart !== undefined) runtime.preStart = validateCommandList(raw.preStart, "runtime.preStart");
   if (raw.env !== undefined) runtime.env = validateEnv(raw.env, "runtime.env");
   return runtime;
 }

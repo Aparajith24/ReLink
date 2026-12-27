@@ -11,6 +11,18 @@ export class GitValidationError extends Error {
   }
 }
 
+export const SAFE_SUBMODULE_UPDATE_ARGS = [
+  "-c",
+  "protocol.ext.allow=never",
+  "-c",
+  "protocol.file.allow=never",
+  "submodule",
+  "update",
+  "--init",
+  "--recursive",
+  "--checkout",
+] as const;
+
 export interface WorktreeHandle {
   refName: RefName;
   gitRef: string;
@@ -74,7 +86,7 @@ export async function initializeSubmodules(
   commitSha: string
 ): Promise<SetupDiagnostic[]> {
   if (!fs.existsSync(path.join(worktreeDir, ".gitmodules"))) return [];
-  const result = await env.run("git", ["submodule", "update", "--init", "--recursive"], {
+  const result = await env.run("git", [...SAFE_SUBMODULE_UPDATE_ARGS], {
     cwd: worktreeDir,
     label: `submodules-${refName}`,
     ref: refName,

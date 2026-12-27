@@ -355,7 +355,7 @@ export async function runRuntimeProbes(
         ref: refName,
         commitSha,
         env: serviceEnv,
-      }, stackDeps);
+      }, stackDeps, config.runtime.preStart);
       for (const dep of dependencyConfigs) {
         dependencyResults.push({ name: dep.name, port: dependencyPorts.get(dep.name)!, started: true, commandId: service.recordId });
       }
@@ -403,6 +403,35 @@ export async function runRuntimeProbes(
           };
         }
         dependencyResults.push({ name: dep.name, port, started: true, commandId: depService.recordId });
+      }
+      for (const [index, argv] of (config.runtime.preStart ?? []).entries()) {
+        if (argv.length === 0) continue;
+        const preStart = await env.run(argv[0], argv.slice(1), {
+          cwd: projectDir,
+          label: `runtime-pre-start-${index + 1}`,
+          ref: refName,
+          commitSha,
+          env: serviceEnv,
+          timeoutMs: config.timeoutMs,
+        });
+        if (!preStart.result.ok) {
+          const message = redactor.redact(
+            `pre-start command ${index + 1} failed (exit ${preStart.result.exitCode ?? "unknown"}): ${preStart.result.error ?? "command failed"}`
+          );
+          stages.push(makeStage("prepare", prepareStarted, "FAIL", message, preStart.record.id));
+          await stopLocalDependencies();
+          return {
+            available: true,
+            started: false,
+            startedAt,
+            startupDurationMs: Date.now() - startupStarted,
+            probes: failedProbeExecutions(context, probes, "UNVERIFIED", message),
+            serviceCommandId: null,
+            error: message,
+            stages,
+            dependencies: dependencyResults.map((entry) => ({ ...entry, started: false, error: message })),
+          };
+        }
       }
       service = env.startService(command[0], command.slice(1), {
         cwd: projectDir,

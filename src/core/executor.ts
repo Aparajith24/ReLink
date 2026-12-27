@@ -1,4 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -190,7 +191,8 @@ export interface ExecutionEnvironment {
     command: string,
     args: string[],
     options: RunOptions,
-    dependencies: ServiceStackDependency[]
+    dependencies: ServiceStackDependency[],
+    preStart?: string[][]
   ): RunningService;
   checkTcp?(port: number, service: RunningService, timeoutMs: number): Promise<{ reachable: boolean; error?: string }>;
   httpRequest(options: HttpProbeOptions): Promise<HttpProbeResponse>;
@@ -788,6 +790,30 @@ function parseCurlResponse(raw: string): { body: string; status: number | null }
   return { body: raw.slice(0, index), status };
 }
 
+function dockerSandboxIdentity(): { uid: number; gid: number } {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
+  const gid = typeof process.getgid === "function" ? process.getgid() : 1000;
+  if (uid === 0 || gid === 0) {
+    throw new Error(
+      "Docker execution refused: ReLink must run as a non-root host user so sandbox containers do not run as root (host uid=0 or gid=0)"
+    );
+  }
+  return { uid, gid };
+}
+
+function appendLimited(
+  current: string,
+  chunk: Buffer,
+  maxBytes: number
+): { value: string; truncated: boolean } {
+  const remaining = maxBytes - Buffer.byteLength(current);
+  if (remaining <= 0) return { value: current, truncated: true };
+  const text = chunk.length > remaining
+    ? chunk.subarray(0, remaining).toString("utf8")
+    : chunk.toString("utf8");
+  return { value: current + text, truncated: chunk.length > remaining };
+}
+
 /**
  * Docker-backed execution. Commands run in disposable containers with:
  * - only the registered worktree mounted at the same absolute path;
@@ -818,6 +844,8 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
   private readonly redactor: Redactor;
   private readonly commands: CommandRecord[] = [];
   private readonly workspaces: string[] = [];
+  private readonly activeContainers = new Set<string>();
+  private readonly containerPrefix: string;
   readonly cacheRoot: string;
   private readonly ownsCacheRoot: boolean;
   private seq = 0;
@@ -836,6 +864,7 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     this.maxBufferBytes = options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
     this.dockerPath = options.dockerPath ?? "docker";
     this.redactor = new Redactor(options.secretValues ?? []);
+    this.containerPrefix = `relink-${process.pid}-${randomBytes(4).toString("hex")}`;
     if (options.cacheDir) {
       this.cacheRoot = path.resolve(options.cacheDir);
       fs.mkdirSync(this.cacheRoot, { recursive: true });
@@ -856,11 +885,22 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
         // Best effort; container writes may still succeed with mount permissions.
       }
     }
-    this.sandboxNote = `Docker executor: disposable containers (${this.image}), image pulled locally, workspace-only bind mount, user namespace, --cap-drop ALL, no-new-privileges, network=${this.network}, cpu=${this.cpus}, memory=${this.memoryMb}MB, pids=${this.pidsLimit}, read-only-rootfs=${this.readOnlyRootfs}, tmpfs=${this.tmpfsSizeMb}MB /tmp. Docker daemon isolation is still a host-managed boundary; no privileged containers or host mounts other than the registered worktree/cache.`;
+    this.sandboxNote = `Docker executor: disposable containers (${this.image}), image pulled locally, workspace-only bind mount, host UID/GID mapped non-root, --cap-drop ALL, no-new-privileges, network=${this.network}, cpu=${this.cpus}, memory=${this.memoryMb}MB, pids=${this.pidsLimit}, read-only-rootfs=${this.readOnlyRootfs}, tmpfs=${this.tmpfsSizeMb}MB /tmp. Docker daemon isolation is still a host-managed boundary; no privileged containers or host mounts other than the registered worktree/cache.`;
   }
 
   async preflight(): Promise<SetupDiagnostic[]> {
     const diagnostics: SetupDiagnostic[] = [];
+    try {
+      dockerSandboxIdentity();
+    } catch (err) {
+      diagnostics.push({
+        code: "DOCKER_ROOT_USER_UNSAFE",
+        stage: "environment",
+        severity: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return diagnostics;
+    }
     const info = spawnSync(this.dockerPath, ["info"], {
       env: buildDockerClientEnv(),
       encoding: "utf8",
@@ -922,13 +962,17 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
   }
 
   private baseDockerRunArgs(name: string, workspace: string, cwd: string, env?: Record<string, string>): string[] {
-    const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
-    const gid = typeof process.getgid === "function" ? process.getgid() : 1000;
+    const { uid, gid } = dockerSandboxIdentity();
     const args = [
       "run",
       "--rm",
+      "--init",
       "--name",
       name,
+      "--label",
+      "relink.managed=true",
+      "--label",
+      `relink.executor=${this.containerPrefix}`,
       "--network",
       this.network === "none" ? "none" : "bridge",
       "--user",
@@ -1004,11 +1048,38 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
 
   private nextContainerName(label: string): string {
     this.containerSeq += 1;
-    return `relink-${process.pid}-${this.containerSeq}-${label
+    return `${this.containerPrefix}-${this.containerSeq}-${label
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 24)}`;
+  }
+
+  private removeContainer(name: string): string | undefined {
+    let result;
+    try {
+      result = spawnSync(this.dockerPath, ["rm", "-f", name], {
+        env: buildDockerClientEnv(),
+        encoding: "utf8",
+        timeout: 10_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.activeContainers.add(name);
+      return message;
+    }
+    const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
+    if (result.error) {
+      this.activeContainers.add(name);
+      return result.error.message;
+    }
+    if (result.status !== 0 && !/No such container|not found/i.test(stderr)) {
+      this.activeContainers.add(name);
+      return stderr || `docker rm -f exited ${result.status}`;
+    }
+    this.activeContainers.delete(name);
+    return undefined;
   }
 
   getCommands(): CommandRecord[] {
@@ -1117,15 +1188,7 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
           // ignore
         }
         // Ensure the container does not survive a killed Docker client.
-        try {
-          spawnSync(this.dockerPath, ["rm", "-f", prepared.name], {
-            env: buildDockerClientEnv(),
-            stdio: "ignore",
-            timeout: 5000,
-          });
-        } catch {
-          // best effort
-        }
+        this.removeContainer(prepared.name);
       }, timeoutMs);
     });
 
@@ -1200,6 +1263,9 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       maxBuffer: options.maxBufferBytes ?? this.maxBufferBytes,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    if (result.error && (result.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+      this.removeContainer(prepared.name);
+    }
     const endedAt = new Date().toISOString();
     const durationMs = Date.now() - startedMs;
     const errorCode = result.error ? (result.error as NodeJS.ErrnoException).code : undefined;
@@ -1232,6 +1298,8 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     const containerName = prepared.name;
     let stdout = "";
     let stderr = "";
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let exited = false;
     let exitCode: number | null = null;
     let signal: NodeJS.Signals | null = null;
@@ -1298,11 +1366,16 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       };
     }
 
+    this.activeContainers.add(containerName);
     child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
+      const appended = appendLimited(stdout, chunk, this.maxBufferBytes);
+      stdout = appended.value;
+      stdoutTruncated ||= appended.truncated;
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+      const appended = appendLimited(stderr, chunk, this.maxBufferBytes);
+      stderr = appended.value;
+      stderrTruncated ||= appended.truncated;
     });
     child.on("error", (err) => {
       spawnError = err.message;
@@ -1314,17 +1387,9 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       exited = true;
     });
 
-    const stopContainer = () => {
-      try {
-        spawnSync(this.dockerPath, ["rm", "-f", containerName], {
-          env: buildDockerClientEnv(),
-          stdio: "ignore",
-          timeout: 10_000,
-        });
-      } catch {
-        // best effort
-      }
-    };
+    const stopContainer = () => this.removeContainer(containerName);
+    const withTruncation = (text: string, truncated: boolean) =>
+      `${text}${truncated ? "\n[relink: output truncated at max buffer]\n" : ""}`;
 
     return {
       pid: child.pid,
@@ -1338,12 +1403,13 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       get signal() {
         return signal;
       },
-      stdout: () => this.redactor.redact(stdout),
-      stderr: () => this.redactor.redact(stderr),
+      stdout: () => this.redactor.redact(withTruncation(stdout, stdoutTruncated)),
+      stderr: () => this.redactor.redact(withTruncation(stderr, stderrTruncated)),
       recordId: id,
       stop: async () => {
+        let cleanupError: string | undefined;
         if (!exited) {
-          stopContainer();
+          cleanupError = stopContainer();
           await new Promise<void>((resolve) => {
             if (exited) return resolve();
             const timer = setTimeout(() => {
@@ -1356,11 +1422,13 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
             });
           });
         } else {
-          stopContainer();
+          cleanupError = stopContainer();
         }
-        const redactedStdout = this.redactor.redact(stdout);
-        const redactedStderr = this.redactor.redact(stderr);
-        const redactedError = spawnError ?? (exited ? undefined : "service did not exit");
+        const redactedStdout = this.redactor.redact(withTruncation(stdout, stdoutTruncated));
+        const redactedStderr = this.redactor.redact(withTruncation(stderr, stderrTruncated));
+        const redactedError = cleanupError
+          ? `container cleanup failed: ${cleanupError}`
+          : spawnError ?? (exited ? undefined : "service did not exit");
         const log = writeCommandLog(
           this.artifactStore,
           id,
@@ -1403,6 +1471,9 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
           logSha256: log.sha256,
         });
         this.commands.push(record);
+        if (cleanupError) {
+          throw new Error(`container cleanup failed for ${containerName}: ${cleanupError}`);
+        }
         return record;
       },
     };
@@ -1415,7 +1486,8 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
   private dockerStackScript(
     command: string,
     args: string[],
-    dependencies: ServiceStackDependency[]
+    dependencies: ServiceStackDependency[],
+    preStart?: string[][]
   ): string {
     const lines: string[] = ["set -u"];
     for (const dep of dependencies) {
@@ -1442,6 +1514,10 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
         );
       }
     }
+    for (const argv of preStart ?? []) {
+      if (argv.length === 0) continue;
+      lines.push(`${argv.map((part) => this.shellQuote(part)).join(" ")} || exit 1`);
+    }
     lines.push(
       `exec ${[command, ...args].map((part) => this.shellQuote(part)).join(" ")}`
     );
@@ -1452,14 +1528,15 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     command: string,
     args: string[],
     options: RunOptions,
-    dependencies: ServiceStackDependency[]
+    dependencies: ServiceStackDependency[],
+    preStart?: string[][]
   ): RunningService {
     validateCommandArgv(command, args);
     const cwd = path.resolve(options.cwd);
     const workspace = this.resolveWorkspace(cwd);
     const name = this.nextContainerName(options.label);
     const env = options.env ?? {};
-    const script = this.dockerStackScript(command, args, dependencies);
+    const script = this.dockerStackScript(command, args, dependencies, preStart);
     const dockerArgs = this.baseDockerRunArgs(name, workspace, cwd, env);
     dockerArgs.push(this.image, "sh", "-c", script);
     const startedAt = new Date().toISOString();
@@ -1468,6 +1545,8 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     const containerName = name;
     let stdout = "";
     let stderr = "";
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let exited = false;
     let exitCode: number | null = null;
     let signal: NodeJS.Signals | null = null;
@@ -1523,11 +1602,16 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
         recordId: id,
       };
     }
+    this.activeContainers.add(containerName);
     child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
+      const appended = appendLimited(stdout, chunk, this.maxBufferBytes);
+      stdout = appended.value;
+      stdoutTruncated ||= appended.truncated;
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+      const appended = appendLimited(stderr, chunk, this.maxBufferBytes);
+      stderr = appended.value;
+      stderrTruncated ||= appended.truncated;
     });
     child.on("error", (err) => {
       spawnError = err.message;
@@ -1538,17 +1622,9 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       signal = sig;
       exited = true;
     });
-    const stopContainer = () => {
-      try {
-        spawnSync(this.dockerPath, ["rm", "-f", containerName], {
-          env: buildDockerClientEnv(),
-          stdio: "ignore",
-          timeout: 10_000,
-        });
-      } catch {
-        // best effort
-      }
-    };
+    const stopContainer = () => this.removeContainer(containerName);
+    const withTruncation = (text: string, truncated: boolean) =>
+      `${text}${truncated ? "\n[relink: output truncated at max buffer]\n" : ""}`;
     return {
       pid: child.pid,
       containerName,
@@ -1561,12 +1637,13 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       get signal() {
         return signal;
       },
-      stdout: () => this.redactor.redact(stdout),
-      stderr: () => this.redactor.redact(stderr),
+      stdout: () => this.redactor.redact(withTruncation(stdout, stdoutTruncated)),
+      stderr: () => this.redactor.redact(withTruncation(stderr, stderrTruncated)),
       recordId: id,
       stop: async () => {
+        let cleanupError: string | undefined;
         if (!exited) {
-          stopContainer();
+          cleanupError = stopContainer();
           await new Promise<void>((resolve) => {
             if (exited) return resolve();
             const timer = setTimeout(() => {
@@ -1579,11 +1656,13 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
             });
           });
         } else {
-          stopContainer();
+          cleanupError = stopContainer();
         }
-        const redactedStdout = this.redactor.redact(stdout);
-        const redactedStderr = this.redactor.redact(stderr);
-        const redactedError = spawnError ?? (exited ? undefined : "service did not exit");
+        const redactedStdout = this.redactor.redact(withTruncation(stdout, stdoutTruncated));
+        const redactedStderr = this.redactor.redact(withTruncation(stderr, stderrTruncated));
+        const redactedError = cleanupError
+          ? `container cleanup failed: ${cleanupError}`
+          : spawnError ?? (exited ? undefined : "service did not exit");
         const log = writeCommandLog(
           this.artifactStore,
           id,
@@ -1626,6 +1705,9 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
           logSha256: log.sha256,
         });
         this.commands.push(record);
+        if (cleanupError) {
+          throw new Error(`container cleanup failed for ${containerName}: ${cleanupError}`);
+        }
         return record;
       },
     };
@@ -1769,6 +1851,9 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
   }
 
   async cleanup(): Promise<void> {
+    for (const container of Array.from(this.activeContainers)) {
+      this.removeContainer(container);
+    }
     if (this.ownsCacheRoot) {
       try {
         fs.rmSync(this.cacheRoot, { recursive: true, force: true });
