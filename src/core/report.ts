@@ -117,6 +117,19 @@ export function renderVerificationReport(evidence: RunEvidence): string {
   lines.push("");
   for (const reason of policy.reasons) lines.push(`- ${cell(reason)}`);
   lines.push("");
+  const failureReasons = policy.failureReasons ?? [];
+  if (failureReasons.length > 0) {
+    lines.push("### Failure reasons and developer actions");
+    lines.push("");
+    lines.push("| Reason | Category | Check | Ref | Detail | Suggested fix |");
+    lines.push("| :--- | :--- | :--- | :--- | :--- | :--- |");
+    for (const reason of failureReasons) {
+      lines.push(
+        `| ${codeCell(reason.code)} | ${codeCell(reason.category)} | ${codeCell(reason.check)} | ${codeCell(reason.ref ?? "—")} | ${cell(reason.summary)}${reason.detail && reason.detail !== reason.summary ? ` — ${cell(reason.detail)}` : ""} | ${cell(reason.guidance.join(" "))} |`
+      );
+    }
+    lines.push("");
+  }
   lines.push(
     `- Required coverage: ${policy.coverage.required.length > 0 ? policy.coverage.required.map((x) => `\`${x}\``).join(", ") : "none explicitly required"}`
   );
@@ -523,6 +536,7 @@ export function buildSummaryJson(evidence: RunEvidence): Record<string, unknown>
     remediated: evidence.repository.remediatedCommit ? ref("remediated") : null,
     coverage: evidence.policy.coverage,
     classifications: evidence.policy.classifications ?? [],
+    failureReasons: evidence.policy.failureReasons ?? [],
     diagnostics: evidence.diagnostics ?? [],
     plan: evidence.plan
       ? {
@@ -531,6 +545,7 @@ export function buildSummaryJson(evidence: RunEvidence): Record<string, unknown>
           expectedCoverage: evidence.plan.expectedCoverage,
           missingConfiguration: evidence.plan.missingConfiguration,
           blockers: evidence.plan.blockers,
+          failureReasons: evidence.plan.failureReasons ?? [],
           availableProbes: evidence.plan.availableProbes.length,
         }
       : null,

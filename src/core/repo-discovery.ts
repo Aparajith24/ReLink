@@ -5,12 +5,15 @@ import type {
   DockerNetworkMode,
   EcosystemId,
   ExecutorMode,
+  FailureReason,
   ProbeSpec,
   ReadinessConfig,
   RuntimeDependencyConfig,
 } from "./types.js";
 import { deriveNodeProbes, derivePythonProbes } from "../adapters/probes.js";
 import { analyzeJavaSources } from "../java-source-analyzer.js";
+import { AUTO_PROVISIONED_SERVICES, provisionAutoServices } from "./database-providers.js";
+import { classifyBlockerMessages } from "./failure-reasons.js";
 
 export class DiscoveryError extends Error {
   constructor(message: string) {
@@ -83,6 +86,7 @@ export interface RepositoryProfile {
   scanTruncated: boolean;
   warnings: string[];
   blockers: string[];
+  failureReasons?: FailureReason[];
 }
 
 export interface AutoConfigOptions {
@@ -99,6 +103,7 @@ export interface AutoConfigResult {
   config: Record<string, unknown>;
   warnings: string[];
   blockers: string[];
+  failureReasons?: FailureReason[];
 }
 
 interface ScannedFiles {
@@ -319,7 +324,7 @@ function collectRequiredEnvKeys(repo: string, files: string[], projectPath: stri
 function serviceForImage(image: string): string | null {
   const lower = image.toLowerCase();
   if (lower.includes("postgres")) return "postgres";
-  if (lower.includes("mariadb")) return "mariadb";
+  if (lower.includes("mariadb")) return "mysql";
   if (lower.includes("mysql")) return "mysql";
   if (lower.includes("redis")) return "redis";
   if (lower.includes("mongo")) return "mongodb";
@@ -350,7 +355,6 @@ function detectServices(repo: string, files: string[]): string[] {
 
 const SECRET_ENV_RE =
   /(?:SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE|API_KEY|ACCESS_KEY|CREDENTIAL|AUTH_KEY)/i;
-const AUTO_PROVISIONED_SERVICES = new Set(["postgres", "redis"]);
 const LOCAL_TEST_SECRET_ENV =
   /^(?:SECRET_KEY|SECRET|JWT_SECRET|APP_SECRET|SESSION_SECRET|CONDUIT_SECRET)$/i;
 
@@ -403,41 +407,15 @@ function planAutoRuntime(
   services: string[],
   requiredEnvKeys: string[]
 ): AutoRuntimePlan {
-  const dependencies: RuntimeDependencyConfig[] = [];
-  const env: Record<string, string> = {};
-  const warnings: string[] = [];
-  const blockers: string[] = [];
   const unsupported = services.filter((service) => !AUTO_PROVISIONED_SERVICES.has(service));
+  const blockers: string[] = [];
   if (unsupported.length > 0) {
     blockers.push(
       `EXTERNAL_SERVICE_REQUIRED: ${unsupported.join(", ")} detected; automatic startup is not supported for these services`
     );
   }
-  if (services.includes("postgres")) {
-    dependencies.push({
-      name: "postgres",
-      command: ["relink-postgres"],
-      env: { POSTGRES_USER: "relink", POSTGRES_DB: "relink" },
-      port: 5432,
-      portEnv: "PGPORT",
-      readiness: { type: "tcp" },
-      startupTimeoutMs: 30_000,
-    });
-    env.DATABASE_URL = "postgresql://relink:relink@127.0.0.1:5432/relink";
-    warnings.push("AUTO_SERVICE_PROVISIONED: postgres (relink-postgres) with local throwaway credentials");
-  }
-  if (services.includes("redis")) {
-    dependencies.push({
-      name: "redis",
-      command: ["redis-server", "--port", "6379", "--save", "", "--appendonly", "no"],
-      port: 6379,
-      readiness: { type: "tcp" },
-      startupTimeoutMs: 15_000,
-    });
-    env.REDIS_URL = "redis://127.0.0.1:6379";
-    env.REDISTOGO_URL = "redis://127.0.0.1:6379";
-    warnings.push("AUTO_SERVICE_PROVISIONED: redis");
-  }
+  const provisioned = provisionAutoServices(services, requiredEnvKeys);
+  const { dependencies, env, warnings } = provisioned;
   for (const key of requiredEnvKeys) {
     if (env[key] !== undefined) continue;
     if (LOCAL_TEST_SECRET_ENV.test(key)) {
@@ -1320,6 +1298,7 @@ export function discoverRepository(options: DiscoveryOptions): RepositoryProfile
   }
   warnings.push(...selected.warnings);
   blockers.push(...selected.blockers);
+  const uniqueBlockers = Array.from(new Set(blockers));
   return {
     schemaVersion: "relink.repo-profile.v1",
     repo,
@@ -1331,7 +1310,8 @@ export function discoverRepository(options: DiscoveryOptions): RepositoryProfile
     scannedFiles: files.length,
     scanTruncated: scanned.truncated,
     warnings: Array.from(new Set(warnings)),
-    blockers: Array.from(new Set(blockers)),
+    blockers: uniqueBlockers,
+    failureReasons: classifyBlockerMessages(uniqueBlockers),
   };
 }
 
@@ -1374,8 +1354,17 @@ export function buildAutoConfig(profile: RepositoryProfile, options: AutoConfigO
     warnings.push("AUTO_CONFIG_NETWORK_REGISTRY: install/build may need package downloads; generated config explicitly opts into Docker bridge networking");
   }
   const ecosystem = selected.ecosystem;
+  const executor = options.executor ?? "docker";
+  if (
+    executor === "local" &&
+    selected.runtime.dependencies?.some((dep) => /^relink-/.test(dep.command[0]))
+  ) {
+    blockers.push(
+      "AUTO_SERVICE_REQUIRES_DOCKER: discovery selected sandboxed database/Redis startup commands; rerun with the Docker executor or configure an existing reachable service manually"
+    );
+  }
   const execution: Record<string, unknown> = {
-    mode: options.executor ?? "docker",
+    mode: executor,
     network,
   };
   if (selected.executionImage) execution.image = selected.executionImage;
@@ -1395,10 +1384,12 @@ export function buildAutoConfig(profile: RepositoryProfile, options: AutoConfigO
     verification: selected.verification,
     execution,
   };
+  const uniqueBlockers = Array.from(new Set(blockers));
   return {
     profile,
     config,
     warnings: Array.from(new Set(warnings)),
-    blockers: Array.from(new Set(blockers)),
+    blockers: uniqueBlockers,
+    failureReasons: classifyBlockerMessages(uniqueBlockers),
   };
 }

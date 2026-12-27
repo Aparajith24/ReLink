@@ -5,6 +5,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { sha256 } from "./core/artifacts.js";
 import { buildSafeEnv, type ExecResult, type ExecutionEnvironment } from "./core/executor.js";
+import { SAFE_SUBMODULE_UPDATE_ARGS } from "./core/git.js";
 import type { RefName, RuntimeRefResult, SetupDiagnostic } from "./core/types.js";
 import {
   MavenDependencyAdapter,
@@ -427,7 +428,7 @@ export class JavaUpgradeVerificationEngine {
       added = true;
       this.executionEnv?.registerWorkspace(dir);
       if (fs.existsSync(path.join(dir, ".gitmodules"))) {
-        const submodules = this.runTool("git", ["submodule", "update", "--init", "--recursive"], {
+        const submodules = this.runTool("git", [...SAFE_SUBMODULE_UPDATE_ARGS], {
           cwd: dir,
           label: "git-submodules",
           ref: refName,
