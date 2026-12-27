@@ -214,6 +214,40 @@ function databaseIsolationReason(detail: string, extra: Partial<FailureReason> =
   );
 }
 
+function authFailureReason(
+  code: "AUTH_FIXTURE_REQUIRED" | "AUTH_FIXTURE_FAILED" | "AUTH_TOKEN_MISSING",
+  detail: string,
+  extra: Partial<FailureReason> = {}
+): FailureReason {
+  if (code === "AUTH_FIXTURE_REQUIRED") {
+    return baseReason(
+      code,
+      "UNVERIFIED",
+      extra.check ?? "runtime-auth",
+      "Authentication fixture is required for protected probes",
+      detail,
+      [
+        "Configure an auth fixture under top-level `auth` and reference it from protected probes with `probe.auth`.",
+        "Use `${secret:NAME}` references for test credentials rather than literal secrets.",
+      ],
+      { ...extra, stage: extra.stage ?? "runtime" }
+    );
+  }
+  return baseReason(
+    code,
+    "ENVIRONMENT_FAILURE",
+    extra.check ?? "runtime-auth",
+    code === "AUTH_TOKEN_MISSING" ? "Authentication token was missing from the login response" : "Authentication fixture login failed",
+    detail,
+    [
+      "Inspect the auth fixture login path, body/headers, expectedStatus, and tokenPath.",
+      "Verify the test user exists via runtime.data.seed or an external fixture and that credentials are supplied through secrets.",
+      "Do not treat protected probes as verified when authentication failed.",
+    ],
+    { ...extra, stage: extra.stage ?? "runtime" }
+  );
+}
+
 export function classifyStartFailureText(
   message: string,
   options: { ref?: RefName; commandId?: string | null; stage?: string } = {}
@@ -234,6 +268,9 @@ export function classifyStartFailureText(
   }
   if (rawCode === "DATABASE_NOT_READY") return databaseNotReadyReason(body || text, codedExtra);
   if (rawCode === "DATABASE_ISOLATION_UNSAFE") return databaseIsolationReason(body || text, codedExtra);
+  if (rawCode === "AUTH_FIXTURE_REQUIRED" || rawCode === "AUTH_FIXTURE_FAILED" || rawCode === "AUTH_TOKEN_MISSING") {
+    return authFailureReason(rawCode, body || text, codedExtra);
+  }
   const envKey = extractEnvironmentKey(text);
   if (envKey) {
     return missingEnvReason(
@@ -282,6 +319,24 @@ export function classifyBlockerMessage(
   }
   if (rawCode === "DATABASE_NOT_READY") return databaseNotReadyReason(body || message.trim(), extra);
   if (rawCode === "DATABASE_ISOLATION_UNSAFE") return databaseIsolationReason(body || message.trim(), extra);
+  if (rawCode === "AUTH_FIXTURE_REQUIRED" || rawCode === "AUTH_FIXTURE_FAILED" || rawCode === "AUTH_TOKEN_MISSING") {
+    return authFailureReason(rawCode, body || message.trim(), extra);
+  }
+  if (rawCode === "EXTERNAL_SERVICE_CREDENTIAL_REQUIRED") {
+    const key = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(body)?.[1] ?? "required credential";
+    return baseReason(
+      rawCode,
+      "UNVERIFIED",
+      "environment",
+      `External service credential required: ${key}`,
+      message.trim(),
+      [
+        `Set ${key} under runtime.env or via a secret reference.`,
+        "Do not invent credentials; mock mode must be configured explicitly for a local service.",
+      ],
+      { ...extra, stage: "plan" }
+    );
+  }
   if (rawCode === "EXTERNAL_SERVICE_REQUIRED") {
     const services = body
       .replace(/\s+detected.*$/i, "")
@@ -406,7 +461,11 @@ function classifyDiagnostic(diagnostic: SetupDiagnostic): FailureReason | undefi
     code === "MIGRATION_COMMAND_FAILED" ||
     code === "SEED_COMMAND_FAILED" ||
     code === "DATABASE_NOT_READY" ||
-    code === "DATABASE_ISOLATION_UNSAFE"
+    code === "DATABASE_ISOLATION_UNSAFE" ||
+    code === "AUTH_FIXTURE_REQUIRED" ||
+    code === "AUTH_FIXTURE_FAILED" ||
+    code === "AUTH_TOKEN_MISSING" ||
+    code === "EXTERNAL_SERVICE_CREDENTIAL_REQUIRED"
   ) {
     const codedMessage = diagnostic.message.startsWith(`${code}:`) ? diagnostic.message : `${code}: ${diagnostic.message}`;
     return classifyBlockerMessage(codedMessage, base);
@@ -720,6 +779,17 @@ export function deriveFailureReasons(input: DeriveFailureReasonsInput): FailureR
         classifyStartFailureText(run.runtime.error, {
           ref,
           commandId: run.runtime.serviceCommandId ?? null,
+          stage: "runtime",
+        })
+      );
+    }
+    for (const fixture of run.runtime?.auth ?? []) {
+      if (fixture.status !== "FAIL") continue;
+      addReason(
+        reasons,
+        classifyStartFailureText(fixture.error ?? `AUTH_FIXTURE_FAILED: ${fixture.name} login failed`, {
+          ref,
+          commandId: run.runtime?.serviceCommandId ?? null,
           stage: "runtime",
         })
       );

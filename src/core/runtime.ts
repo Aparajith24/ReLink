@@ -7,6 +7,7 @@ import { sha256 } from "./artifacts.js";
 import {
   assertionDescriptions,
   evaluateProbeAssertions,
+  extractJsonPathValue,
   normalizeResponseBody,
   summarizeLatency,
 } from "./assertions.js";
@@ -15,6 +16,8 @@ import { Redactor, resolveSecretTemplates } from "./redaction.js";
 import { runtimeSetupCommands } from "./data-lifecycle.js";
 import type {
   AdapterContext,
+  AuthFixtureExecution,
+  AuthLoginConfig,
   LifecycleStage,
   ProbeAssertionResult,
   ProbeExecution,
@@ -74,13 +77,14 @@ function makeStage(
   };
 }
 
-function failedProbeExecutions(
+function failedProbeExecution(
   context: AdapterContext,
-  probes: ProbeSpec[],
+  probe: ProbeSpec,
   status: "UNVERIFIED" | "UNKNOWN",
-  message: string
-): ProbeExecution[] {
-  return probes.map((probe) => ({
+  message: string,
+  commandId?: string | null
+): ProbeExecution {
+  return {
     probe,
     ref: context.refName,
     commitSha: context.commitSha,
@@ -91,6 +95,7 @@ function failedProbeExecutions(
     durationMs: 0,
     error: message,
     failureReason: message,
+    ...(commandId !== undefined ? { commandId } : {}),
     request: {
       method: probe.method,
       path: probe.path,
@@ -99,7 +104,16 @@ function failedProbeExecutions(
     },
     expectedStatus: probe.expectedStatus,
     assertions: assertionDescriptions(probe, false),
-  }));
+  };
+}
+
+function failedProbeExecutions(
+  context: AdapterContext,
+  probes: ProbeSpec[],
+  status: "UNVERIFIED" | "UNKNOWN",
+  message: string
+): ProbeExecution[] {
+  return probes.map((probe) => failedProbeExecution(context, probe, status, message));
 }
 
 function redactValue(value: unknown, redactor: Redactor): unknown {
@@ -169,6 +183,31 @@ function resolvedEnv(
   }
   env[context.config.runtime.portEnv] = String(port);
   return env;
+}
+
+function resolveAuthLogin(
+  login: AuthLoginConfig,
+  secrets: Record<string, string>,
+  dependencyPorts: Map<string, number>
+): AuthLoginConfig {
+  const resolve = (value: string, field: string) =>
+    resolveDependencyTemplates(
+      resolveSecretTemplates(value, secrets, field),
+      dependencyPorts
+    );
+  return {
+    ...login,
+    path: resolve(login.path, "auth.login.path"),
+    headers: login.headers
+      ? Object.fromEntries(
+          Object.entries(login.headers).map(([key, value]) => [
+            key,
+            resolve(value, `auth.login.headers.${key}`),
+          ])
+        )
+      : undefined,
+    body: login.body === undefined ? undefined : resolve(login.body, "auth.login.body"),
+  };
 }
 
 function resolveProbe(
@@ -346,7 +385,7 @@ export async function runRuntimeProbes(
 
   const prepareStarted = Date.now();
   const secretValues = context.secretValues ?? {};
-  const redactor = new Redactor(Object.values(secretValues));
+  let redactor = new Redactor(Object.values(secretValues));
   const appPort = config.runtime.port ?? (await findFreePort());
   const dependencyPorts = new Map<string, number>();
   const dependencyConfigs = config.runtime.dependencies ?? [];
@@ -568,9 +607,100 @@ export async function runRuntimeProbes(
       };
     }
 
+    const authExecutions: AuthFixtureExecution[] = [];
+    const authSessions = new Map<
+      string,
+      { token?: string; header: string; scheme?: string; error?: string }
+    >();
+    const authNames = Array.from(
+      new Set(probes.map((probe) => probe.auth).filter((name): name is string => Boolean(name)))
+    );
+    const redactionValues = new Set(Object.values(secretValues));
+    for (const name of authNames) {
+      const fixture = config.auth?.[name];
+      if (!fixture) {
+        const message = `AUTH_FIXTURE_REQUIRED: auth fixture ${name} is not defined`;
+        authSessions.set(name, { header: "Authorization", error: message });
+        authExecutions.push({ name, status: "FAIL", error: message });
+        continue;
+      }
+      const login = resolveAuthLogin(fixture.login, secretValues, dependencyPorts);
+      const observed = await env.httpRequest({
+        method: login.method,
+        url: `${baseUrl}${login.path}`,
+        headers: login.headers,
+        body: login.body,
+        timeoutMs: config.runtime.probeTimeoutMs,
+        service,
+      });
+      const loginStatusOk =
+        observed.status !== null &&
+        (login.expectedStatus !== undefined
+          ? observed.status === login.expectedStatus
+          : observed.status >= 200 && observed.status < 300);
+      if (observed.status === null || !loginStatusOk) {
+        const detail = observed.error
+          ? redactor.redact(observed.error)
+          : `HTTP ${observed.status}`;
+        const message = redactor.redact(`AUTH_FIXTURE_FAILED: login for ${name} failed (${detail})`);
+        authSessions.set(name, { header: login.header, scheme: login.scheme, error: message });
+        authExecutions.push({
+          name,
+          status: "FAIL",
+          httpStatus: observed.status,
+          durationMs: observed.durationMs,
+          error: message,
+        });
+        continue;
+      }
+      const extracted = extractJsonPathValue(observed.body, login.tokenPath);
+      if (!extracted.found || typeof extracted.value !== "string" || extracted.value.length === 0) {
+        const message = `AUTH_TOKEN_MISSING: tokenPath ${login.tokenPath} did not return a non-empty string${
+          extracted.error ? ` (${extracted.error})` : ""
+        }`;
+        authSessions.set(name, { header: login.header, scheme: login.scheme, error: message });
+        authExecutions.push({
+          name,
+          status: "FAIL",
+          httpStatus: observed.status,
+          durationMs: observed.durationMs,
+          error: message,
+        });
+        continue;
+      }
+      const token = extracted.value;
+      redactionValues.add(token);
+      authSessions.set(name, {
+        token,
+        header: login.header,
+        scheme: login.scheme,
+      });
+      authExecutions.push({
+        name,
+        status: "PASS",
+        httpStatus: observed.status,
+        durationMs: observed.durationMs,
+      });
+    }
+    if (authNames.length > 0) redactor = new Redactor(redactionValues);
+
     const probesStarted = Date.now();
     for (const [index, originalProbe] of probes.entries()) {
-      const probe = resolvedProbes[index];
+      let probe = resolvedProbes[index];
+      if (probe.auth) {
+        const session = authSessions.get(probe.auth);
+        if (!session?.token) {
+          const message =
+            session?.error ?? `AUTH_FIXTURE_REQUIRED: auth fixture ${probe.auth} is not defined`;
+          executions.push(
+            failedProbeExecution(context, originalProbe, "UNVERIFIED", message, service.recordId)
+          );
+          continue;
+        }
+        const headers = { ...(probe.headers ?? {}) };
+        headers[session.header] = session.scheme ? `${session.scheme} ${session.token}` : session.token;
+        probe = { ...probe, headers };
+      }
       const repeat = probe.repeat ?? 1;
       const samples: ProbeSample[] = [];
       const latencySamples: number[] = [];
@@ -708,6 +838,7 @@ export async function runRuntimeProbes(
       serviceCommandId: service.recordId,
       stages,
       dependencies: dependencyResults,
+      ...(authExecutions.length > 0 ? { auth: authExecutions } : {}),
     };
   } finally {
     const stopStarted = Date.now();

@@ -174,6 +174,8 @@ function buildConfigSnapshot(
     python: config.python,
     execution: config.execution,
     secrets: config.secrets,
+    ...(config.auth ? { auth: config.auth } : {}),
+    ...(config.externalServices ? { externalServices: config.externalServices } : {}),
     ...(config.historyDir ? { historyDir: config.historyDir } : {}),
   };
 }
@@ -257,6 +259,13 @@ export async function runVerification(
         ...Array.from((probe.body ?? "").matchAll(/\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g), (m) => m[1]),
         ...Array.from(probe.path.matchAll(/\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g), (m) => m[1]),
       ]),
+      ...Object.values(config.auth ?? {}).flatMap((fixture) => [
+        ...Object.values(fixture.login.headers ?? {}).flatMap((value) =>
+          Array.from(value.matchAll(/\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g), (m) => m[1])
+        ),
+        ...Array.from((fixture.login.body ?? "").matchAll(/\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g), (m) => m[1]),
+        ...Array.from(fixture.login.path.matchAll(/\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g), (m) => m[1]),
+      ]),
     ])
   );
   for (const name of referencedSecrets) {
@@ -264,6 +273,15 @@ export async function runVerification(
     if (!ref) throw new ConfigError(`configuration references undefined secret ${name}`);
     if (hostEnv[ref.fromEnv] === undefined) {
       throw new ConfigError(`required secret ${name} is not set in host environment variable ${ref.fromEnv}`);
+    }
+  }
+  for (const service of config.externalServices ?? []) {
+    if (service.mode !== "user-required") continue;
+    const missing = (service.requiredEnv ?? []).filter((key) => config.runtime.env[key] === undefined);
+    if (missing.length > 0) {
+      throw new ConfigError(
+        `external service ${service.name} requires environment variables: ${missing.join(", ")}; set them under runtime.env (use secret references for credentials) or change externalServices mode`
+      );
     }
   }
   const secretValues = resolveSecretValues(config, hostEnv);
@@ -485,6 +503,11 @@ export async function runVerification(
       .filter((run): run is RefRun => Boolean(run))
       .map((run) => ({ ref: run.refName, stages: run.runtime?.stages ?? [] }))
       .filter((entry) => entry.stages.length > 0);
+    const authFixtures = [baselineRun, candidateRun, remediatedRun]
+      .filter((run): run is RefRun => Boolean(run))
+      .flatMap((run) =>
+        (run.runtime?.auth ?? []).map((fixture) => ({ ref: run.refName, ...fixture }))
+      );
     const allTests = [baselineRun, candidateRun, remediatedRun]
       .filter((run): run is RefRun => Boolean(run))
       .map((run) => ({
@@ -565,6 +588,7 @@ export async function runVerification(
       probes: allProbes,
       probeComparisons: evaluation.probeComparisons,
       ...(runtimeStages.length > 0 ? { runtimeStages } : {}),
+      ...(authFixtures.length > 0 ? { authFixtures } : {}),
       routeEvidence,
       remediation: remediationEvidence,
       regressions: evaluation.regressions,

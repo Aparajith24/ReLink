@@ -496,6 +496,28 @@ function collectCoverage(
     incomplete: [],
   };
 
+  const baselineAuth = new Map(
+    (baseline.runtime?.auth ?? []).map((fixture) => [fixture.name, fixture])
+  );
+  for (const candidateAuth of candidate.runtime?.auth ?? []) {
+    const baseAuth = baselineAuth.get(candidateAuth.name);
+    if (candidateAuth.status === "FAIL" && baseAuth?.status === "PASS") {
+      extraRegressions.push({
+        id: `runtime-auth:${candidateAuth.name}`,
+        kind: "runtime-auth",
+        name: candidateAuth.name,
+        message: `candidate auth fixture failed while baseline passed: ${candidateAuth.error ?? "login failed"}`,
+        baseline: "PASS",
+        candidate: "FAIL",
+        commandId: candidate.runtime?.serviceCommandId ?? null,
+      });
+    } else if (candidateAuth.status === "FAIL" && baseAuth?.status === "FAIL") {
+      preExisting.push(
+        `auth fixture failed on baseline and candidate: ${candidateAuth.name}${candidateAuth.error ? ` (${candidateAuth.error})` : ""}`
+      );
+    }
+  }
+
   const baseBuild = baseline.build;
   const candBuild = candidate.build;
   if (

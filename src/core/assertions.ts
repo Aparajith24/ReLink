@@ -102,6 +102,25 @@ function getJsonPath(
   return { found: true, value: current };
 }
 
+export function extractJsonPathValue(
+  body: string,
+  path: string
+): { found: boolean; value?: unknown; error?: string } {
+  let root: unknown;
+  try {
+    root = JSON.parse(body);
+  } catch (err) {
+    return { found: false, error: `response body is not valid JSON: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  let segments: JsonPathSegment[];
+  try {
+    segments = parseJsonPath(path);
+  } catch (err) {
+    return { found: false, error: `invalid JSON path: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  return getJsonPath(root, segments);
+}
+
 function deleteJsonPath(value: unknown, segments: JsonPathSegment[]): unknown {
   if (segments.length === 0) return null;
   let current: unknown = value;
