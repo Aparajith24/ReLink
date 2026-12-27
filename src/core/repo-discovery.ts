@@ -8,11 +8,13 @@ import type {
   FailureReason,
   ProbeSpec,
   ReadinessConfig,
+  RuntimeDataConfig,
   RuntimeDependencyConfig,
 } from "./types.js";
 import { deriveNodeProbes, derivePythonProbes } from "../adapters/probes.js";
 import { analyzeJavaSources } from "../java-source-analyzer.js";
 import { AUTO_PROVISIONED_SERVICES, provisionAutoServices } from "./database-providers.js";
+import { detectDataLifecycle } from "./data-lifecycle.js";
 import { classifyBlockerMessages } from "./failure-reasons.js";
 
 export class DiscoveryError extends Error {
@@ -59,6 +61,7 @@ export interface DiscoveredProject {
     startupTimeoutMs?: number;
     dependencies?: RuntimeDependencyConfig[];
     env?: Record<string, string>;
+    data?: RuntimeDataConfig;
   };
   verification: {
     requireBuild: boolean;
@@ -704,6 +707,20 @@ function buildNodeCandidate(
   const autoRuntime = planAutoRuntime(repo, projectPath, services, requiredEnvKeys);
   warnings.push(...envWarnings(envKeys), ...autoRuntime.warnings);
   blockers.push(...autoRuntime.blockers);
+  const dataLifecycle = detectDataLifecycle({
+    repo,
+    projectPath,
+    files: files.filter((file) => relativeInProject(projectPath, file)).map((file) => pathInProject(projectPath, file)),
+    ecosystem: "node",
+    services,
+    packageManager: manager,
+    packageScripts: scripts,
+    packageDependencies: deps,
+    packageJson: manifest,
+  });
+  evidence.push(...dataLifecycle.evidence);
+  warnings.push(...dataLifecycle.warnings);
+  blockers.push(...dataLifecycle.blockers);
   const hasDeps = nodePackageHasDependencies(manifest);
   const needsNetwork = hasDeps || fs.existsSync(path.join(projectDir, "package-lock.json")) || fs.existsSync(path.join(projectDir, "pnpm-lock.yaml")) || fs.existsSync(path.join(projectDir, "yarn.lock")) || fs.existsSync(path.join(projectDir, "bun.lock")) || fs.existsSync(path.join(projectDir, "bun.lockb"));
   return {
@@ -725,6 +742,7 @@ function buildNodeCandidate(
       ...(detectedPort !== undefined ? { port: detectedPort } : {}),
       ...(autoRuntime.dependencies.length > 0 ? { dependencies: autoRuntime.dependencies } : {}),
       ...(Object.keys(autoRuntime.env).length > 0 ? { env: autoRuntime.env } : {}),
+      ...(dataLifecycle.data ? { data: dataLifecycle.data } : {}),
     },
     verification: {
       requireBuild: Boolean(
@@ -999,6 +1017,18 @@ function buildPythonCandidate(
   }
   warnings.push(...envWarnings(envKeys), ...autoRuntime.warnings);
   blockers.push(...autoRuntime.blockers);
+  const dataLifecycle = detectDataLifecycle({
+    repo,
+    projectPath,
+    files: localFiles.map((file) => pathInProject(projectPath, file)),
+    ecosystem: "python",
+    services,
+    manifestText,
+    pythonExecutable: "python3",
+  });
+  evidence.push(...dataLifecycle.evidence);
+  warnings.push(...dataLifecycle.warnings);
+  blockers.push(...dataLifecycle.blockers);
   const needsNetwork = Boolean(commands.install) || hasRequirements || hasPyproject;
   return {
     path: projectPath,
@@ -1017,6 +1047,7 @@ function buildPythonCandidate(
       startupTimeoutMs: 30_000,
       ...(autoRuntime.dependencies.length > 0 ? { dependencies: autoRuntime.dependencies } : {}),
       ...(Object.keys(autoRuntime.env).length > 0 ? { env: autoRuntime.env } : {}),
+      ...(dataLifecycle.data ? { data: dataLifecycle.data } : {}),
     },
     verification: {
       requireBuild: true,
@@ -1177,6 +1208,18 @@ function buildJavaCandidate(
   const autoRuntime = planAutoRuntime(repo, projectPath, services, requiredEnvKeys);
   warnings.push(...envWarnings(envKeys), ...autoRuntime.warnings);
   blockers.push(...autoRuntime.blockers);
+  const dataLifecycle = detectDataLifecycle({
+    repo,
+    projectPath,
+    files: files.filter((file) => relativeInProject(projectPath, file)).map((file) => pathInProject(projectPath, file)),
+    ecosystem: "java-spring",
+    services,
+    manifestText,
+    buildSystem,
+  });
+  const javaEvidence = [`manifest:${manifestFile}`, `buildSystem:${buildSystem}`, ...dataLifecycle.evidence];
+  warnings.push(...dataLifecycle.warnings);
+  blockers.push(...dataLifecycle.blockers);
   return {
     path: projectPath,
     ecosystem: "java-spring",
@@ -1194,6 +1237,7 @@ function buildJavaCandidate(
       startupTimeoutMs: 60_000,
       ...(autoRuntime.dependencies.length > 0 ? { dependencies: autoRuntime.dependencies } : {}),
       ...(Object.keys(autoRuntime.env).length > 0 ? { env: autoRuntime.env } : {}),
+      ...(dataLifecycle.data ? { data: dataLifecycle.data } : {}),
     },
     verification: {
       requireBuild: true,
@@ -1203,7 +1247,7 @@ function buildJavaCandidate(
     envKeys,
     requiredServices: services,
     needsNetwork: true,
-    evidence: [`manifest:${manifestFile}`, `buildSystem:${buildSystem}`],
+    evidence: javaEvidence,
     warnings,
     blockers: Array.from(new Set(blockers)),
   };
@@ -1346,6 +1390,7 @@ export function buildAutoConfig(profile: RepositoryProfile, options: AutoConfigO
   if (selected.runtime.env && Object.keys(selected.runtime.env).length > 0) {
     runtime.env = selected.runtime.env;
   }
+  if (selected.runtime.data) runtime.data = selected.runtime.data;
   const probes = selected.runtime.probes.map((probe) => ({ ...probe }));
   const network = options.network ?? (selected.needsNetwork ? "registry" : "none");
   const warnings = [...profile.warnings, ...selected.warnings];
