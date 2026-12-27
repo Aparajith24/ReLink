@@ -72,9 +72,13 @@ describe("dependency discovery depth", () => {
     const root = tempDir("relink-submodule-");
     fs.writeFileSync(path.join(root, ".gitmodules"), "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = https://example.invalid/lib.git\n");
     let invoked = false;
+    let invokedArgs: string[] = [];
     const fakeEnv = {
       run: async (command: string, args: string[]) => {
-        if (command === "git" && args[0] === "submodule") invoked = true;
+        if (command === "git" && args.includes("submodule")) {
+          invoked = true;
+          invokedArgs = args;
+        }
         return {
           record: { id: "cmd-submodule" },
           result: { ok: true, exitCode: 0, timedOut: false, stdout: "", stderr: "", error: undefined },
@@ -83,6 +87,9 @@ describe("dependency discovery depth", () => {
     } as unknown as ExecutionEnvironment;
     const diagnostics = await initializeSubmodules(fakeEnv, root, "baseline", "a".repeat(40));
     expect(invoked).toBe(true);
+    expect(invokedArgs).toContain("--checkout");
+    expect(invokedArgs).toContain("protocol.ext.allow=never");
+    expect(invokedArgs).toContain("protocol.file.allow=never");
     expect(diagnostics.some((diagnostic) => diagnostic.code === "SUBMODULES_INITIALIZED")).toBe(true);
   });
 

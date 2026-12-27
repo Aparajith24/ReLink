@@ -159,15 +159,16 @@ class DemoController {
         {
           name: "service-app",
           scripts: { start: "node server.js" },
-          dependencies: { express: "^4.0.0", mongoose: "^8.0.0" },
+          dependencies: { express: "^4.0.0" },
         },
         null,
         2
       ),
       "server.js": `app.get("/health", handler);\n`,
+      "docker-compose.yml": "services:\n  bus:\n    image: rabbitmq:3-management\n",
     });
     const unsupportedProfile = discoverRepository({ repo: unsupported });
-    expect(unsupportedProfile.requiredServices).toContain("mongodb");
+    expect(unsupportedProfile.requiredServices).toContain("rabbitmq");
     expect(unsupportedProfile.blockers.some((entry) => entry.startsWith("EXTERNAL_SERVICE_REQUIRED"))).toBe(true);
     const unsupportedConfig = buildAutoConfig(unsupportedProfile, {
       base: "main",
@@ -227,6 +228,61 @@ def health():
       })
     );
     expect(() => loadConfig({ cli: {}, configObject: config.config, configDir: services })).not.toThrow();
+  });
+
+  test("auto-provisions MySQL and MongoDB with connection-string injection", () => {
+    const repo = tempDir("relink-discover-mysql-mongo-");
+    writeFiles(repo, {
+      "package.json": JSON.stringify(
+        {
+          name: "multi-db-app",
+          scripts: { start: "node server.js" },
+          dependencies: { express: "^4.0.0", mongoose: "^8.0.0", mysql2: "^3.0.0" },
+        },
+        null,
+        2
+      ),
+      "server.js": `app.get("/health", handler);\n`,
+    });
+    const profile = discoverRepository({ repo });
+    expect(profile.requiredServices).toEqual(expect.arrayContaining(["mongodb", "mysql"]));
+    expect(profile.blockers).toEqual([]);
+    const config = buildAutoConfig(profile, { base: "main", candidate: "upgrade", repoValue: "." });
+    const runtime = config.config.runtime as Record<string, unknown>;
+    expect(runtime.dependencies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "mysql", command: ["relink-mysql"] }),
+        expect.objectContaining({ name: "mongodb", command: ["relink-mongod"] }),
+      ])
+    );
+    expect(runtime.env).toEqual(
+      expect.objectContaining({
+        MONGODB_URL: "mongodb://127.0.0.1:27017/relink",
+        MYSQL_URL: "mysql://relink:relink@127.0.0.1:3306/relink",
+        DATABASE_URL: "mysql://relink:relink@127.0.0.1:3306/relink",
+      })
+    );
+    expect(() => loadConfig({ cli: {}, configObject: config.config, configDir: repo })).not.toThrow();
+  });
+
+  test("blocks auto-provisioned sandbox services when local executor is selected", () => {
+    const repo = tempDir("relink-discover-local-services-");
+    writeFiles(repo, {
+      "package.json": JSON.stringify(
+        { name: "mongo-local-app", scripts: { start: "node server.js" }, dependencies: { express: "^4.0.0", mongoose: "^8.0.0" } },
+        null,
+        2
+      ),
+      "server.js": `app.get("/health", handler);\n`,
+    });
+    const profile = discoverRepository({ repo });
+    const config = buildAutoConfig(profile, {
+      base: "main",
+      candidate: "upgrade",
+      repoValue: ".",
+      executor: "local",
+    });
+    expect(config.blockers.some((blocker) => blocker.startsWith("AUTO_SERVICE_REQUIRES_DOCKER:"))).toBe(true);
   });
 
   test("detects hardcoded Node ports and Flask factory/development entrypoints", () => {

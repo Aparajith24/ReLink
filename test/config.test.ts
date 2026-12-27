@@ -357,6 +357,34 @@ describe("explicit configuration validation", () => {
     ).toThrow(/--project cannot be overridden/);
   });
 
+  test("validates runtime.preStart migration and seed commands", () => {
+    const root = fixture();
+    const configPath = writeConfig(path.join(root, "runtime-pre-start.json"), baseConfig({
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        preStart: [
+          ["node", "scripts/migrate.js"],
+          ["node", "scripts/seed.js"],
+        ],
+      },
+    }));
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    expect(config.runtime.preStart).toEqual([
+      ["node", "scripts/migrate.js"],
+      ["node", "scripts/seed.js"],
+    ]);
+
+    const shellPath = writeConfig(path.join(root, "runtime-pre-start-shell.json"), baseConfig({
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        preStart: [["sh", "-c", "echo migrate"]],
+      },
+    }));
+    expect(() => loadConfig({ cli: { configPath: shellPath }, cwd: root })).toThrow(/shell interpreters are not allowed/);
+  });
+
   test("CLI flags override config values", () => {
     const root = fixture();
     const configPath = writeConfig(path.join(root, "relink.config.json"), baseConfig());

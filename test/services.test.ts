@@ -314,3 +314,100 @@ server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
     expect(result.evidence.tests.find((entry) => entry.ref === "candidate")?.status).toBe("FAIL");
   }, 60_000);
 });
+
+describe("runtime preStart commands", () => {
+  test("runs migration/seed commands before app startup and reports failures", async () => {
+    const root = tempDir("relink-prestart-");
+    const repo = path.join(root, "repo");
+    initGitRepo(
+      repo,
+      {
+        "package.json": JSON.stringify({ name: "prestart-app", version: "1.0.0", type: "module" }),
+        "server.js": `import fs from "node:fs";
+import http from "node:http";
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/seeded") {
+    try { res.writeHead(200); res.end(fs.readFileSync("seeded.txt", "utf8").trim()); }
+    catch { res.writeHead(500); res.end("not seeded"); }
+    return;
+  }
+  res.writeHead(404); res.end("not found");
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`,
+        "test/smoke.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.ok(true));`,
+      },
+      "baseline"
+    );
+    createBranch(repo, "upgrade");
+    commitFiles(repo, { "CHANGELOG.txt": "upgrade\n" }, "upgrade");
+    checkout(repo, "main");
+
+    const base = {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      candidate: "upgrade",
+      execution: { mode: "local" as const },
+      commands: {
+        install: [],
+        build: ["node", "--check", "server.js"],
+        test: ["node", "--test", "test/smoke.test.mjs"],
+      },
+      probes: [
+        { name: "health", method: "GET", path: "/health" },
+        { name: "seeded", method: "GET", path: "/seeded" },
+      ],
+      verification: { requireRuntimeProbes: true },
+      outputs: {
+        report: "out/report.md",
+        summary: "out/summary.json",
+        evidence: "out/evidence.json",
+        artifactsDir: "out/artifacts",
+      },
+    };
+
+    const successConfig = loadConfig({
+      cli: {
+        configPath: writeConfig(path.join(root, "success.json"), {
+          ...base,
+          runtime: {
+            command: ["node", "server.js"],
+            readyPath: "/health",
+            startupTimeoutMs: 5000,
+            probeTimeoutMs: 2000,
+            preStart: [["node", "-e", "require('node:fs').writeFileSync('seeded.txt','seeded')"]],
+          },
+        }),
+      },
+      cwd: root,
+    });
+    const success = await runVerification({ config: successConfig, mode: "real" });
+    expect(success.evidence.policy.decision).toBe("VERIFIED");
+    expect(success.evidence.commands.filter((command) => command.label === "runtime-pre-start-1")).toHaveLength(2);
+    expect(success.evidence.probes.some((probe) => probe.probe.name === "seeded" && probe.status === "PASS")).toBe(true);
+    expect(success.evidence.plan?.services.startupRequirements.join(" ")).toContain("preStart commands");
+
+    const failingConfig = loadConfig({
+      cli: {
+        configPath: writeConfig(path.join(root, "failing.json"), {
+          ...base,
+          runtime: {
+            command: ["node", "server.js"],
+            readyPath: "/health",
+            startupTimeoutMs: 5000,
+            probeTimeoutMs: 2000,
+            preStart: [["node", "-e", "process.exit(2)"]],
+          },
+        }),
+      },
+      cwd: root,
+    });
+    const failed = await runVerification({ config: failingConfig, mode: "real" });
+    expect(failed.evidence.policy.decision).not.toBe("VERIFIED");
+    expect(failed.evidence.policy.failureReasons?.some((reason) => reason.code === "APPLICATION_FAILED_TO_START")).toBe(true);
+  }, 60_000);
+});

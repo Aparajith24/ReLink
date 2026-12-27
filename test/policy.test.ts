@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { classifyBlockerMessages, classifyStartFailureText } from "../src/core/failure-reasons.js";
 import { InvalidStateTransitionError, RunStateMachine } from "../src/core/lifecycle.js";
 import { classifyTests, evaluatePolicy } from "../src/core/policy.js";
 import type {
@@ -675,5 +676,59 @@ describe("verification policy", () => {
     });
     expect(result.policy.decision).toBe("UNVERIFIED");
     expect(result.policy.coverage.unverified.join(" ")).toContain("tests");
+  });
+
+  test("structured failure reasons identify missing env, database, framework, startup, route and probe causes", () => {
+    const blockers = classifyBlockerMessages([
+      "ENV_CONFIGURATION_REQUIRED: API_KEY is required but no safe local value or supported service was configured",
+      "EXTERNAL_SERVICE_REQUIRED: mysql detected; automatic startup is not supported for these services",
+      "PIPFILE_INSTALL_UNSUPPORTED: Pipfile is present but pipenv install is not automatically configured",
+      "NO_RUNTIME_COMMAND: no start script, main entry or common Node server entry was found",
+      "NO_PROBES: no safe GET/HEAD probes were derived from source, tests or OpenAPI files",
+    ]);
+    expect(blockers.map((reason) => reason.code)).toEqual([
+      "MISSING_ENVIRONMENT_VARIABLE",
+      "DATABASE_UNAVAILABLE",
+      "UNSUPPORTED_FRAMEWORK",
+      "APPLICATION_FAILED_TO_START",
+      "ROUTE_DISCOVERY_FAILED",
+    ]);
+    expect(blockers[0].summary).toContain("API_KEY");
+    expect(blockers[0].guidance.join(" ")).toContain("runtime.env");
+    expect(blockers[1].summary).toContain("mysql");
+    expect(blockers[1].guidance.join(" ")).toContain("runtime.dependencies");
+
+    const env = classifyStartFailureText("service exited before becoming ready: KeyError: 'FLASK_APP'");
+    expect(env.code).toBe("MISSING_ENVIRONMENT_VARIABLE");
+    expect(env.summary).toContain("FLASK_APP");
+
+    const database = classifyStartFailureText(
+      "service exited before becoming ready: OperationalError: connection refused postgres://127.0.0.1:5432"
+    );
+    expect(database.code).toBe("DATABASE_UNAVAILABLE");
+
+    const startup = classifyStartFailureText("service exited before becoming ready: ImportError: cannot import name x");
+    expect(startup.code).toBe("APPLICATION_FAILED_TO_START");
+    expect(startup.guidance.join(" ")).toContain("startup");
+  });
+
+  test("evaluatePolicy exposes failure reasons for an application that failed to start and a failed probe", () => {
+    const runtime = makeRuntime("candidate", [
+      {
+        ...makeExecution({ ref: "candidate", httpStatus: null, status: "UNVERIFIED" }),
+        error: "no runtime start command configured",
+        failureReason: undefined,
+      },
+    ], { started: false, error: "service exited before becoming ready: ImportError: cannot import name _app_ctx_stack" });
+    const result = evaluatePolicy({
+      config: makeConfig({ requireRuntimeProbes: true }),
+      baseline: makeRun("baseline", {
+        runtime: makeRuntime("baseline", [], { started: false, error: "service exited before becoming ready: ImportError: cannot import name _app_ctx_stack" }),
+      }),
+      candidate: makeRun("candidate", { runtime }),
+      limitations: [],
+    });
+    expect(result.policy.failureReasons?.some((reason) => reason.code === "APPLICATION_FAILED_TO_START")).toBe(true);
+    expect(result.policy.failureReasons?.some((reason) => reason.code === "PROBE_EXECUTION_FAILED")).toBe(true);
   });
 });
