@@ -1,3 +1,5 @@
+import type { AuthFixtureConfig } from "./types.js";
+
 const SECRET_REF_RE = /\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
 export class SecretReferenceError extends Error {
@@ -36,6 +38,7 @@ export function referencedSecretNames(input: {
     body?: string;
     path?: string;
   }>;
+  auth?: Record<string, AuthFixtureConfig>;
 }): string[] {
   const names = new Set<string>();
   for (const value of Object.values(input.runtimeEnv ?? {})) {
@@ -47,6 +50,15 @@ export function referencedSecretNames(input: {
     }
     if (probe.body) for (const name of listSecretReferences(probe.body)) names.add(name);
     if (probe.path) for (const name of listSecretReferences(probe.path)) names.add(name);
+  }
+  for (const fixture of Object.values(input.auth ?? {})) {
+    for (const value of Object.values(fixture.login.headers ?? {})) {
+      for (const name of listSecretReferences(value)) names.add(name);
+    }
+    if (fixture.login.body) {
+      for (const name of listSecretReferences(fixture.login.body)) names.add(name);
+    }
+    for (const name of listSecretReferences(fixture.login.path)) names.add(name);
   }
   return [...names];
 }

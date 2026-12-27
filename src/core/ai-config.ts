@@ -282,6 +282,8 @@ function baselineConfigObject(base: NormalizedConfig): Record<string, unknown> {
     },
     execution: base.execution,
     secrets: base.secrets,
+    ...(base.auth ? { auth: base.auth } : {}),
+    ...(base.externalServices ? { externalServices: base.externalServices } : {}),
     timeoutMs: base.timeoutMs,
     ...(base.historyDir ? { historyDir: base.historyDir } : {}),
   };

@@ -57,6 +57,10 @@ export type FailureReasonCode =
   | "SEED_REQUIRED_NOT_CONFIGURED"
   | "SEED_COMMAND_FAILED"
   | "EXTERNAL_SERVICE_UNAVAILABLE"
+  | "EXTERNAL_SERVICE_CREDENTIAL_REQUIRED"
+  | "AUTH_FIXTURE_REQUIRED"
+  | "AUTH_FIXTURE_FAILED"
+  | "AUTH_TOKEN_MISSING"
   | "UNSUPPORTED_FRAMEWORK"
   | "APPLICATION_FAILED_TO_START"
   | "ROUTE_DISCOVERY_FAILED"
@@ -117,6 +121,35 @@ export interface RuntimeDependencyConfig {
   portEnv?: string;
   readiness?: ReadinessConfig;
   startupTimeoutMs?: number;
+}
+
+export interface AuthLoginConfig {
+  method: HttpMethod;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+  expectedStatus?: number;
+  tokenPath: string;
+  header: string;
+  scheme?: string;
+}
+
+export interface AuthFixtureConfig {
+  login: AuthLoginConfig;
+}
+
+export interface ExternalServiceConfig {
+  name: string;
+  requiredEnv?: string[];
+  mode: "user-required" | "mock" | "disabled";
+}
+
+export interface AuthFixtureExecution {
+  name: string;
+  status: "PASS" | "FAIL";
+  httpStatus?: number | null;
+  durationMs?: number;
+  error?: string;
 }
 
 /** Per-ref data setup. `reset` is intentionally restricted to per-ref isolation. */
@@ -211,6 +244,8 @@ export interface ProbeSpec {
   repeat?: number;
   normalize?: ProbeNormalize;
   maxLatencyDeltaMs?: number;
+  /** Optional auth fixture name defined under top-level `auth`. */
+  auth?: string;
   source: string;
 }
 
@@ -317,6 +352,7 @@ export interface RuntimeRefResult {
     commandId?: string | null;
     error?: string;
   }>;
+  auth?: AuthFixtureExecution[];
 }
 
 export interface RefRun {
@@ -357,6 +393,7 @@ export type RegressionKind =
   | "candidate-build"
   | "test"
   | "runtime-startup"
+  | "runtime-auth"
   | "runtime-probe";
 
 export interface Regression {
@@ -624,6 +661,8 @@ export interface RunEvidence {
     python: PythonConfigSnapshot;
     execution: ExecutionConfigSnapshot;
     secrets: Record<string, SecretReference>;
+    auth?: Record<string, AuthFixtureConfig>;
+    externalServices?: ExternalServiceConfig[];
     historyDir?: string;
   };
   environment: EnvironmentEvidence;
@@ -634,6 +673,7 @@ export interface RunEvidence {
   probes: ProbeExecution[];
   probeComparisons: ProbeComparison[];
   runtimeStages?: Array<{ ref: RefName; stages: LifecycleStage[] }>;
+  authFixtures?: Array<{ ref: RefName } & AuthFixtureExecution>;
   routeEvidence: RouteEvidence[];
   remediation: RemediationEvidence[];
   regressions: Regression[];
@@ -772,6 +812,8 @@ export interface NormalizedConfig {
   java: JavaConfigSnapshot;
   node: NodeConfigSnapshot;
   python: PythonConfigSnapshot;
+  auth?: Record<string, AuthFixtureConfig>;
+  externalServices?: ExternalServiceConfig[];
   verification: VerificationConfig;
   outputs: OutputsConfigSnapshot;
   execution: ExecutionConfigSnapshot;

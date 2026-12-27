@@ -18,6 +18,8 @@ import type {
   JavaConfigSnapshot,
   NodeConfigSnapshot,
   AssertionValueType,
+  AuthFixtureConfig,
+  ExternalServiceConfig,
   NormalizedConfig,
   OutputsConfigSnapshot,
   ProbeAssertion,
@@ -400,6 +402,7 @@ function validateProbes(value: unknown, field: string): ProbeSpec[] {
         "repeat",
         "normalize",
         "maxLatencyDeltaMs",
+        "auth",
         "source",
       ],
       `${field}[${index}]`
@@ -483,6 +486,13 @@ function validateProbes(value: unknown, field: string): ProbeSpec[] {
       }
       maxLatencyDeltaMs = item.maxLatencyDeltaMs;
     }
+    let auth: string | undefined;
+    if (item.auth !== undefined) {
+      auth = expectString(item.auth, `${field}[${index}].auth`);
+      if (!/^[A-Za-z0-9._-]+$/.test(auth)) {
+        fail(`${field}[${index}].auth contains unsupported characters`);
+      }
+    }
     const source = item.source === undefined ? "config" : expectString(item.source, `${field}[${index}].source`);
     probes.push({
       name,
@@ -496,10 +506,143 @@ function validateProbes(value: unknown, field: string): ProbeSpec[] {
       ...(repeatValue !== undefined ? { repeat: repeatValue } : {}),
       ...(normalize !== undefined ? { normalize } : {}),
       ...(maxLatencyDeltaMs !== undefined ? { maxLatencyDeltaMs } : {}),
+      ...(auth !== undefined ? { auth } : {}),
       source,
     });
   }
   return probes;
+}
+
+function validateAuthHeaders(value: unknown, field: string): Record<string, string> {
+  const rawHeaders = expectObject(value, field);
+  const headers: Record<string, string> = {};
+  for (const [key, headerValue] of Object.entries(rawHeaders)) {
+    if (!/^[A-Za-z0-9-]+$/.test(key)) fail(`${field} has an invalid name: ${key}`);
+    if (typeof headerValue !== "string" || /[\0\r\n]/.test(headerValue)) {
+      fail(`${field}.${key} must be a single-line string`);
+    }
+    headers[key] = headerValue;
+  }
+  return headers;
+}
+
+function validateAuth(value: unknown, field: string): Record<string, AuthFixtureConfig> {
+  const obj = expectObject(value, field);
+  const names = Object.keys(obj);
+  if (names.length > 20) fail(`${field} supports at most 20 fixtures`);
+  const fixtures: Record<string, AuthFixtureConfig> = {};
+  for (const [name, rawFixture] of Object.entries(obj)) {
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) fail(`${field}.${name} contains unsupported characters`);
+    const fixture = expectObject(rawFixture, `${field}.${name}`);
+    rejectUnknownKeys(fixture, ["login"], `${field}.${name}`);
+    if (fixture.login === undefined) fail(`${field}.${name}.login is required`);
+    const loginObj = expectObject(fixture.login, `${field}.${name}.login`);
+    rejectUnknownKeys(
+      loginObj,
+      ["method", "path", "headers", "body", "expectedStatus", "tokenPath", "header", "scheme"],
+      `${field}.${name}.login`
+    );
+    const methodRaw =
+      loginObj.method === undefined
+        ? "POST"
+        : expectString(loginObj.method, `${field}.${name}.login.method`).toUpperCase();
+    if (!(HTTP_METHODS as readonly string[]).includes(methodRaw)) {
+      fail(`${field}.${name}.login.method must be one of ${HTTP_METHODS.join(", ")}`);
+    }
+    const loginPath = expectString(loginObj.path, `${field}.${name}.login.path`);
+    if (!loginPath.startsWith("/") || /\s/.test(loginPath) || loginPath.length > 2048) {
+      fail(`${field}.${name}.login.path must be an absolute URL path without whitespace`);
+    }
+    let headers: Record<string, string> | undefined;
+    if (loginObj.headers !== undefined) {
+      headers = validateAuthHeaders(loginObj.headers, `${field}.${name}.login.headers`);
+    }
+    let body: string | undefined;
+    if (loginObj.body !== undefined) {
+      if (typeof loginObj.body !== "string") fail(`${field}.${name}.login.body must be a string`);
+      if (Buffer.byteLength(loginObj.body) > 64 * 1024) fail(`${field}.${name}.login.body is too large`);
+      if (loginObj.body.includes("\0")) fail(`${field}.${name}.login.body contains control characters`);
+      body = loginObj.body;
+    }
+    let expectedStatus: number | undefined;
+    if (loginObj.expectedStatus !== undefined) {
+      if (
+        typeof loginObj.expectedStatus !== "number" ||
+        !Number.isInteger(loginObj.expectedStatus) ||
+        loginObj.expectedStatus < 100 ||
+        loginObj.expectedStatus > 599
+      ) {
+        fail(`${field}.${name}.login.expectedStatus must be an HTTP status integer`);
+      }
+      expectedStatus = loginObj.expectedStatus;
+    }
+    const tokenPath = expectString(loginObj.tokenPath, `${field}.${name}.login.tokenPath`);
+    try {
+      parseJsonPath(tokenPath);
+    } catch (err) {
+      fail(`${field}.${name}.login.tokenPath is invalid: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const header =
+      loginObj.header === undefined
+        ? "Authorization"
+        : expectString(loginObj.header, `${field}.${name}.login.header`);
+    if (!/^[A-Za-z0-9-]+$/.test(header)) fail(`${field}.${name}.login.header is invalid`);
+    const scheme =
+      loginObj.scheme === undefined
+        ? "Bearer"
+        : expectString(loginObj.scheme, `${field}.${name}.login.scheme`);
+    if (!/^[A-Za-z0-9._~-]+$/.test(scheme)) fail(`${field}.${name}.login.scheme contains unsupported characters`);
+    fixtures[name] = {
+      login: {
+        method: methodRaw as HttpMethod,
+        path: loginPath,
+        ...(headers !== undefined ? { headers } : {}),
+        ...(body !== undefined ? { body } : {}),
+        ...(expectedStatus !== undefined ? { expectedStatus } : {}),
+        tokenPath,
+        header,
+        scheme,
+      },
+    };
+  }
+  return fixtures;
+}
+
+function validateExternalServices(value: unknown, field: string): ExternalServiceConfig[] {
+  if (!Array.isArray(value)) fail(`${field} must be an array`);
+  if (value.length > 20) fail(`${field} supports at most 20 entries`);
+  const services: ExternalServiceConfig[] = [];
+  const names = new Set<string>();
+  for (const [index, raw] of value.entries()) {
+    const item = expectObject(raw, `${field}[${index}]`);
+    rejectUnknownKeys(item, ["name", "requiredEnv", "mode"], `${field}[${index}]`);
+    const name = expectString(item.name, `${field}[${index}].name`);
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) fail(`${field}[${index}].name contains unsupported characters`);
+    if (names.has(name)) fail(`duplicate external service name: ${name}`);
+    names.add(name);
+    let requiredEnv: string[] | undefined;
+    if (item.requiredEnv !== undefined) {
+      requiredEnv = expectStringArray(item.requiredEnv, `${field}[${index}].requiredEnv`, true);
+      for (const key of requiredEnv) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || isForbiddenEnvKey(key) || RESERVED_ENV_KEYS.has(key)) {
+          fail(`${field}[${index}].requiredEnv contains an unsafe environment variable name: ${key}`);
+        }
+      }
+    }
+    const modeRaw =
+      item.mode === undefined
+        ? "user-required"
+        : expectString(item.mode, `${field}[${index}].mode`);
+    if (!["user-required", "mock", "disabled"].includes(modeRaw)) {
+      fail(`${field}[${index}].mode must be user-required, mock or disabled`);
+    }
+    services.push({
+      name,
+      ...(requiredEnv !== undefined ? { requiredEnv } : {}),
+      mode: modeRaw as ExternalServiceConfig["mode"],
+    });
+  }
+  return services;
 }
 
 function validateReadiness(value: unknown, field: string): ReadinessConfig {
@@ -641,6 +784,8 @@ interface RawConfig {
   outputs?: Record<string, unknown>;
   execution?: Record<string, unknown>;
   secrets?: Record<string, SecretReference>;
+  auth?: Record<string, AuthFixtureConfig>;
+  externalServices?: ExternalServiceConfig[];
   timeoutMs?: number;
   historyDir?: string;
 }
@@ -683,6 +828,8 @@ function parseRawConfigValue(parsed: unknown): RawConfig {
       "outputs",
       "execution",
       "secrets",
+      "auth",
+      "externalServices",
       "timeoutMs",
       "historyDir",
     ],
@@ -725,6 +872,10 @@ function parseRawConfigValue(parsed: unknown): RawConfig {
   if (obj.outputs !== undefined) raw.outputs = expectObject(obj.outputs, "outputs");
   if (obj.execution !== undefined) raw.execution = expectObject(obj.execution, "execution");
   if (obj.secrets !== undefined) raw.secrets = parseRawSecrets(obj.secrets);
+  if (obj.auth !== undefined) raw.auth = validateAuth(obj.auth, "auth");
+  if (obj.externalServices !== undefined) {
+    raw.externalServices = validateExternalServices(obj.externalServices, "externalServices");
+  }
   if (obj.timeoutMs !== undefined) {
     if (typeof obj.timeoutMs !== "number" || !Number.isFinite(obj.timeoutMs) || obj.timeoutMs < 1000) {
       fail("timeoutMs must be a number >= 1000");
@@ -1110,6 +1261,13 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
     env: { ...runtime.env },
   };
   const probes = raw.probes ? [...raw.probes] : [];
+  const auth = raw.auth ?? {};
+  const externalServices = raw.externalServices ?? [];
+  for (const probe of probes) {
+    if (probe.auth && !(probe.auth in auth)) {
+      fail(`probe ${probe.name}.auth references undefined auth fixture ${probe.auth}`);
+    }
+  }
   const secrets = raw.secrets ?? {};
   const execution = parseRawExecution(raw.execution, ecosystem, cli);
   const runtimeSecretEnv: Record<string, string> = { ...runtime.env };
@@ -1121,7 +1279,7 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
       runtimeSecretEnv[`dependency.${dep.name}.${key}`] = value;
     }
   }
-  for (const name of referencedSecretNames({ runtimeEnv: runtimeSecretEnv, probes })) {
+  for (const name of referencedSecretNames({ runtimeEnv: runtimeSecretEnv, probes, auth })) {
     if (!(name in secrets)) {
       fail(`configuration references undefined secret ${name}; define it under secrets`);
     }
@@ -1237,6 +1395,8 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
     outputs,
     execution,
     secrets,
+    ...(Object.keys(auth).length > 0 ? { auth } : {}),
+    ...(externalServices.length > 0 ? { externalServices } : {}),
     timeoutMs,
     historyDir: historyDir ?? null,
   };
@@ -1259,6 +1419,8 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
     outputs,
     execution,
     secrets,
+    ...(Object.keys(auth).length > 0 ? { auth } : {}),
+    ...(externalServices.length > 0 ? { externalServices } : {}),
     timeoutMs,
     ...(historyDir ? { historyDir } : {}),
     configFile: cli.configPath ? path.resolve(cwd, cli.configPath) : undefined,
@@ -1299,7 +1461,7 @@ export function loadConfigs(options: LoadConfigOptions): NormalizedConfig[] {
     fail("services must be a non-empty array");
   }
   if (options.cli.demo) fail("--demo cannot be combined with a multi-service config");
-  for (const forbidden of ["project", "ecosystem", "commands", "runtime", "probes", "java", "node", "python", "verification"] as const) {
+  for (const forbidden of ["project", "ecosystem", "commands", "runtime", "probes", "java", "node", "python", "auth", "externalServices", "verification"] as const) {
     if (parsed[forbidden] !== undefined) {
       fail(`top-level ${forbidden} cannot be combined with services; configure it per service`);
     }
@@ -1320,6 +1482,8 @@ export function loadConfigs(options: LoadConfigOptions): NormalizedConfig[] {
     "java",
     "node",
     "python",
+    "auth",
+    "externalServices",
     "verification",
   ];
   const names = new Set<string>();
