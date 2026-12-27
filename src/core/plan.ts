@@ -314,6 +314,7 @@ export function buildVerificationPlan(config: NormalizedConfig): VerificationPla
       runtimeCommand: runtime.command,
       runtimeCommandSource: runtimeSource,
       runtimeDependencies,
+      ...(runtime.data ? { data: runtime.data } : {}),
       port: runtime.port,
       portEnv: runtime.portEnv,
       readiness,
@@ -325,6 +326,17 @@ export function buildVerificationPlan(config: NormalizedConfig): VerificationPla
           : []),
         ...(runtimeDependencies.length > 0
           ? [`dependencies: ${runtimeDependencies.map((dep) => dep.name).join(", ")}`]
+          : []),
+        ...(runtime.data
+          ? [
+              `data lifecycle: reset=${runtime.data.reset}`,
+              ...(runtime.data.migrate && runtime.data.migrate.length > 0
+                ? [`migrate commands: ${runtime.data.migrate.map((argv) => argv.join(" ")).join("; ")}`]
+                : []),
+              ...(runtime.data.seed && runtime.data.seed.length > 0
+                ? [`seed commands: ${runtime.data.seed.map((argv) => argv.join(" ")).join("; ")}`]
+                : []),
+            ]
           : []),
         ...(runtime.preStart && runtime.preStart.length > 0
           ? [`preStart commands: ${runtime.preStart.map((argv) => argv.join(" ")).join("; ")}`]

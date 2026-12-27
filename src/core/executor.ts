@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { CommandRecord, DockerNetworkMode, RefName, SetupDiagnostic } from "./types.js";
+import type { CommandRecord, DockerNetworkMode, RefName, RuntimeSetupCommand, SetupDiagnostic } from "./types.js";
 import { ArtifactStore, sha256 } from "./artifacts.js";
 import { Redactor } from "./redaction.js";
 
@@ -192,7 +192,7 @@ export interface ExecutionEnvironment {
     args: string[],
     options: RunOptions,
     dependencies: ServiceStackDependency[],
-    preStart?: string[][]
+    setupCommands?: RuntimeSetupCommand[]
   ): RunningService;
   checkTcp?(port: number, service: RunningService, timeoutMs: number): Promise<{ reachable: boolean; error?: string }>;
   httpRequest(options: HttpProbeOptions): Promise<HttpProbeResponse>;
@@ -1487,7 +1487,7 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     command: string,
     args: string[],
     dependencies: ServiceStackDependency[],
-    preStart?: string[][]
+    setupCommands: RuntimeSetupCommand[] = []
   ): string {
     const lines: string[] = ["set -u"];
     for (const dep of dependencies) {
@@ -1514,9 +1514,10 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
         );
       }
     }
-    for (const argv of preStart ?? []) {
-      if (argv.length === 0) continue;
-      lines.push(`${argv.map((part) => this.shellQuote(part)).join(" ")} || exit 1`);
+    for (const setup of setupCommands) {
+      if (setup.argv.length === 0) continue;
+      const marker = `RELINK_SETUP_FAILED kind=${setup.kind} label=${setup.label}`;
+      lines.push(`( ${setup.argv.map((part) => this.shellQuote(part)).join(" ")} ) || { echo ${this.shellQuote(marker)} >&2; exit 1; }`);
     }
     lines.push(
       `exec ${[command, ...args].map((part) => this.shellQuote(part)).join(" ")}`
@@ -1529,14 +1530,14 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     args: string[],
     options: RunOptions,
     dependencies: ServiceStackDependency[],
-    preStart?: string[][]
+    setupCommands: RuntimeSetupCommand[] = []
   ): RunningService {
     validateCommandArgv(command, args);
     const cwd = path.resolve(options.cwd);
     const workspace = this.resolveWorkspace(cwd);
     const name = this.nextContainerName(options.label);
     const env = options.env ?? {};
-    const script = this.dockerStackScript(command, args, dependencies, preStart);
+    const script = this.dockerStackScript(command, args, dependencies, setupCommands);
     const dockerArgs = this.baseDockerRunArgs(name, workspace, cwd, env);
     dockerArgs.push(this.image, "sh", "-c", script);
     const startedAt = new Date().toISOString();

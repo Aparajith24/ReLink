@@ -50,6 +50,12 @@ export interface FailureClassification {
 export type FailureReasonCode =
   | "MISSING_ENVIRONMENT_VARIABLE"
   | "DATABASE_UNAVAILABLE"
+  | "DATABASE_NOT_READY"
+  | "DATABASE_ISOLATION_UNSAFE"
+  | "MIGRATION_REQUIRED_NOT_CONFIGURED"
+  | "MIGRATION_COMMAND_FAILED"
+  | "SEED_REQUIRED_NOT_CONFIGURED"
+  | "SEED_COMMAND_FAILED"
   | "EXTERNAL_SERVICE_UNAVAILABLE"
   | "UNSUPPORTED_FRAMEWORK"
   | "APPLICATION_FAILED_TO_START"
@@ -111,6 +117,20 @@ export interface RuntimeDependencyConfig {
   portEnv?: string;
   readiness?: ReadinessConfig;
   startupTimeoutMs?: number;
+}
+
+/** Per-ref data setup. `reset` is intentionally restricted to per-ref isolation. */
+export interface RuntimeDataConfig {
+  reset: "per-ref";
+  migrate?: string[][];
+  seed?: string[][];
+}
+
+/** Internal runtime setup command with provenance used for execution and failure attribution. */
+export interface RuntimeSetupCommand {
+  argv: string[];
+  kind: "migrate" | "seed" | "setup";
+  label: string;
 }
 
 export type AssertionValueType =
@@ -657,7 +677,9 @@ export interface RuntimeConfigSnapshot {
   probeTimeoutMs: number;
   env: Record<string, string>;
   dependencies?: RuntimeDependencyConfig[];
-  /** Commands run inside the sandbox after dependencies are ready and before the app starts (for migrations/seeds). */
+  /** Typed per-ref migration/seed setup. Compiled before preStart in runtime execution. */
+  data?: RuntimeDataConfig;
+  /** Escape hatch for additional pre-start commands run after dependencies are ready and before the app starts. */
   preStart?: string[][];
 }
 
@@ -684,6 +706,7 @@ export interface VerificationPlan {
     runtimeCommand?: string[];
     runtimeCommandSource: string;
     runtimeDependencies: RuntimeDependencyConfig[];
+    data?: RuntimeDataConfig;
     port?: number;
     portEnv: string;
     readiness: ReadinessConfig;

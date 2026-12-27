@@ -1,4 +1,7 @@
+import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { sha256 } from "./artifacts.js";
 import {
@@ -9,6 +12,7 @@ import {
 } from "./assertions.js";
 import { prioritizeProbes } from "./history.js";
 import { Redactor, resolveSecretTemplates } from "./redaction.js";
+import { runtimeSetupCommands } from "./data-lifecycle.js";
 import type {
   AdapterContext,
   LifecycleStage,
@@ -19,6 +23,7 @@ import type {
   ReadinessConfig,
   RuntimeDependencyConfig,
   RuntimeRefResult,
+  RuntimeSetupCommand,
 } from "./types.js";
 import type { ServiceStackDependency } from "./executor.js";
 
@@ -194,6 +199,45 @@ function resolveProbe(
   };
 }
 
+function setupFailureCode(kind: RuntimeSetupCommand["kind"]): string {
+  if (kind === "migrate") return "MIGRATION_COMMAND_FAILED";
+  if (kind === "seed") return "SEED_COMMAND_FAILED";
+  return "APPLICATION_FAILED_TO_START";
+}
+
+function parseStackSetupFailure(text: string): { kind: RuntimeSetupCommand["kind"]; label: string } | undefined {
+  const match = /RELINK_SETUP_FAILED kind=(migrate|seed|setup) label=([^\s]+)/.exec(text);
+  if (!match) return undefined;
+  return { kind: match[1] as RuntimeSetupCommand["kind"], label: match[2] };
+}
+
+/**
+ * Each ref gets its own database data directory. Docker containers are already
+ * disposable per ref; local mode uses a temporary directory and removes it
+ * during cleanup. An explicit dep.env value always wins.
+ */
+function dependencyDataDirEnv(
+  name: string,
+  context: AdapterContext,
+  localDataDirs: string[],
+  existingEnv: Record<string, string>
+): Record<string, string> {
+  let key: string | undefined;
+  if (/postgres/i.test(name)) key = "RELINK_PGDATA";
+  else if (/mysql|mariadb/i.test(name)) key = "RELINK_MYSQLDATA";
+  else if (/mongo/i.test(name)) key = "RELINK_MONGODATA";
+  if (!key || existingEnv[key] !== undefined) return {};
+  const safeName = name.replace(/[^A-Za-z0-9._-]/g, "_");
+  if (context.env.mode === "local") {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `relink-${context.refName}-${safeName}-`));
+    localDataDirs.push(dir);
+    return { [key]: dir };
+  }
+  return {
+    [key]: `/tmp/relink-data/${context.runId}/${context.refName}/${safeName}`,
+  };
+}
+
 async function waitForReadiness(
   context: AdapterContext,
   service: ReturnType<AdapterContext["env"]["startService"]>,
@@ -316,6 +360,7 @@ export async function runRuntimeProbes(
   const startupStarted = Date.now();
   const localDependencies: Array<{ name: string; service: ReturnType<AdapterContext["env"]["startService"]>; port: number }> = [];
   const dependencyResults: NonNullable<RuntimeRefResult["dependencies"]> = [];
+  const localDataDirs: string[] = [];
   const stopLocalDependencies = async () => {
     for (const dep of localDependencies.reverse()) {
       try {
@@ -325,7 +370,16 @@ export async function runRuntimeProbes(
       }
     }
     localDependencies.length = 0;
+    for (const dir of localDataDirs.reverse()) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+    }
+    localDataDirs.length = 0;
   };
+  const setupCommands = runtimeSetupCommands(config.runtime);
   let service: ReturnType<AdapterContext["env"]["startService"]>;
   try {
     if (dependencyConfigs.length > 0 && env.mode === "docker" && env.startServiceStack) {
@@ -338,6 +392,9 @@ export async function runRuntimeProbes(
         depEnv[dep.portEnv ?? "PORT"] = String(port);
         if (!("RELINK_DEPENDENCY_" + dep.name.toUpperCase().replace(/[^A-Z0-9]/g, "_") + "_PORT" in depEnv)) {
           depEnv[`RELINK_DEPENDENCY_${dep.name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_PORT`] = String(port);
+        }
+        for (const [key, value] of Object.entries(dependencyDataDirEnv(dep.name, context, localDataDirs, depEnv))) {
+          if (depEnv[key] === undefined) depEnv[key] = value;
         }
         return {
           name: dep.name,
@@ -355,7 +412,7 @@ export async function runRuntimeProbes(
         ref: refName,
         commitSha,
         env: serviceEnv,
-      }, stackDeps, config.runtime.preStart);
+      }, stackDeps, setupCommands);
       for (const dep of dependencyConfigs) {
         dependencyResults.push({ name: dep.name, port: dependencyPorts.get(dep.name)!, started: true, commandId: service.recordId });
       }
@@ -369,6 +426,9 @@ export async function runRuntimeProbes(
         depEnv[dep.portEnv ?? "PORT"] = String(port);
         if (!("RELINK_DEPENDENCY_" + dep.name.toUpperCase().replace(/[^A-Z0-9]/g, "_") + "_PORT" in depEnv)) {
           depEnv[`RELINK_DEPENDENCY_${dep.name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_PORT`] = String(port);
+        }
+        for (const [key, value] of Object.entries(dependencyDataDirEnv(dep.name, context, localDataDirs, depEnv))) {
+          if (depEnv[key] === undefined) depEnv[key] = value;
         }
         const depService = env.startService(dep.command[0], dep.command.slice(1), {
           cwd: projectDir,
@@ -404,19 +464,22 @@ export async function runRuntimeProbes(
         }
         dependencyResults.push({ name: dep.name, port, started: true, commandId: depService.recordId });
       }
-      for (const [index, argv] of (config.runtime.preStart ?? []).entries()) {
-        if (argv.length === 0) continue;
-        const preStart = await env.run(argv[0], argv.slice(1), {
+      for (const [index, setup] of setupCommands.entries()) {
+        if (setup.argv.length === 0) continue;
+        const preStart = await env.run(setup.argv[0], setup.argv.slice(1), {
           cwd: projectDir,
-          label: `runtime-pre-start-${index + 1}`,
+          label: setup.label,
           ref: refName,
           commitSha,
           env: serviceEnv,
           timeoutMs: config.timeoutMs,
         });
         if (!preStart.result.ok) {
+          const detail = `exit ${preStart.result.exitCode ?? "unknown"}: ${preStart.result.error ?? "command failed"}`;
           const message = redactor.redact(
-            `pre-start command ${index + 1} failed (exit ${preStart.result.exitCode ?? "unknown"}): ${preStart.result.error ?? "command failed"}`
+            setup.kind === "setup"
+              ? `pre-start command ${index + 1} failed (${detail})`
+              : `${setupFailureCode(setup.kind)}: ${setup.label} failed (${detail})`
           );
           stages.push(makeStage("prepare", prepareStarted, "FAIL", message, preStart.record.id));
           await stopLocalDependencies();
@@ -478,6 +541,12 @@ export async function runRuntimeProbes(
       stages.push(makeStage("readiness", readinessStage, "PASS", undefined, service.recordId));
     } else {
       error = readiness.error ?? "service did not become ready";
+      const stackSetupFailure = parseStackSetupFailure(`${service.stderr()}\n${service.stdout()}`);
+      if (stackSetupFailure) {
+        error = redactor.redact(
+          `${setupFailureCode(stackSetupFailure.kind)}: ${stackSetupFailure.label} failed before application startup (${error})`
+        );
+      }
       stages.push(makeStage("start", startStage, service.hasExited ? "FAIL" : "PASS", undefined, service.recordId));
       stages.push(makeStage("readiness", readinessStage, "FAIL", error, service.recordId));
     }

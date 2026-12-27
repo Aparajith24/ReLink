@@ -27,6 +27,7 @@ import type {
   PythonConfigSnapshot,
   ReadinessConfig,
   RuntimeConfigSnapshot,
+  RuntimeDataConfig,
   RuntimeDependencyConfig,
   SecretReference,
   VerificationConfig,
@@ -734,6 +735,22 @@ function parseRawConfigValue(parsed: unknown): RawConfig {
   return raw;
 }
 
+function validateRuntimeData(value: unknown, field: string): RuntimeDataConfig {
+  const obj = expectObject(value, field);
+  rejectUnknownKeys(obj, ["reset", "migrate", "seed"], field);
+  const resetRaw = obj.reset === undefined ? "per-ref" : expectString(obj.reset, `${field}.reset`);
+  if (resetRaw !== "per-ref") {
+    fail(`${field}.reset must be "per-ref"; shared database state between baseline and candidate is not supported`);
+  }
+  const data: RuntimeDataConfig = { reset: "per-ref" };
+  if (obj.migrate !== undefined) data.migrate = validateCommandList(obj.migrate, `${field}.migrate`);
+  if (obj.seed !== undefined) data.seed = validateCommandList(obj.seed, `${field}.seed`);
+  if ((data.migrate?.length ?? 0) === 0 && (data.seed?.length ?? 0) === 0) {
+    fail(`${field} must define at least one migrate or seed command`);
+  }
+  return data;
+}
+
 function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   command?: string[];
   port?: number;
@@ -744,6 +761,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   probeTimeoutMs: number;
   env: Record<string, string>;
   dependencies?: RuntimeDependencyConfig[];
+  data?: RuntimeDataConfig;
   preStart?: string[][];
 } {
   const runtime: {
@@ -756,6 +774,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
     probeTimeoutMs: number;
     env: Record<string, string>;
     dependencies?: RuntimeDependencyConfig[];
+    data?: RuntimeDataConfig;
     preStart?: string[][];
   } = {
     portEnv: "PORT",
@@ -767,7 +786,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   if (!raw) return runtime;
   rejectUnknownKeys(
     raw,
-    ["command", "port", "portEnv", "readyPath", "readiness", "startupTimeoutMs", "probeTimeoutMs", "env", "dependencies", "preStart"],
+    ["command", "port", "portEnv", "readyPath", "readiness", "startupTimeoutMs", "probeTimeoutMs", "env", "dependencies", "data", "preStart"],
     "runtime"
   );
   if (raw.command !== undefined) runtime.command = validateCommand(raw.command, "runtime.command");
@@ -807,6 +826,7 @@ function parseRawRuntime(raw: Record<string, unknown> | undefined): {
   if (raw.dependencies !== undefined) {
     runtime.dependencies = validateRuntimeDependencies(raw.dependencies, "runtime.dependencies");
   }
+  if (raw.data !== undefined) runtime.data = validateRuntimeData(raw.data, "runtime.data");
   if (raw.preStart !== undefined) runtime.preStart = validateCommandList(raw.preStart, "runtime.preStart");
   if (raw.env !== undefined) runtime.env = validateEnv(raw.env, "runtime.env");
   return runtime;
