@@ -90,7 +90,7 @@ function databaseUnavailableReason(service: string, detail: string, extra: Parti
     detail,
     [
       `Start ${service} as a configured runtime.dependencies service with a command, port, and readiness check, or point runtime.env at an existing reachable service.`,
-      "Automatic local provisioning currently supports PostgreSQL and Redis; MySQL/MongoDB must be configured explicitly.",
+      "Automatic sandbox provisioning supports PostgreSQL, MySQL/MariaDB, MongoDB and Redis when the matching service is detected; otherwise configure runtime.dependencies explicitly.",
       "Do not put real credentials in the config; use a secret reference.",
     ],
     { ...extra, stage: extra.stage ?? "runtime" }
@@ -144,11 +144,96 @@ function applicationStartReason(detail: string, extra: Partial<FailureReason> = 
   );
 }
 
+function dataCommandFailedReason(
+  code: "MIGRATION_COMMAND_FAILED" | "SEED_COMMAND_FAILED",
+  detail: string,
+  extra: Partial<FailureReason> = {}
+): FailureReason {
+  const kind = code === "MIGRATION_COMMAND_FAILED" ? "migration" : "seed";
+  return baseReason(
+    code,
+    "ENVIRONMENT_FAILURE",
+    extra.check ?? "data",
+    `Database ${kind} command failed`,
+    detail,
+    [
+      `Inspect the captured ${kind} command log and the database/service readiness evidence.`,
+      "Verify runtime.data, database credentials/URLs, migration files, and the per-ref database lifecycle.",
+      "Do not silently skip a failed migration or treat the application as verified when data setup failed.",
+    ],
+    { ...extra, stage: extra.stage ?? "prepare" }
+  );
+}
+
+function dataRequiredReason(
+  code: "MIGRATION_REQUIRED_NOT_CONFIGURED" | "SEED_REQUIRED_NOT_CONFIGURED",
+  detail: string,
+  extra: Partial<FailureReason> = {}
+): FailureReason {
+  const kind = code === "MIGRATION_REQUIRED_NOT_CONFIGURED" ? "migration" : "seed";
+  return baseReason(
+    code,
+    "UNVERIFIED",
+    extra.check ?? "data",
+    `Database ${kind} is required but not configured`,
+    detail,
+    [
+      `Configure runtime.data.${kind === "migration" ? "migrate" : "seed"} with an explicit argv command in relink.config.json.`,
+      "Use a deterministic command that is safe to run inside the sandbox against a fresh per-ref database.",
+      "Do not rely on a README instruction or an arbitrary repository script without explicit configuration.",
+    ],
+    { ...extra, stage: extra.stage ?? "plan" }
+  );
+}
+
+function databaseNotReadyReason(detail: string, extra: Partial<FailureReason> = {}): FailureReason {
+  return baseReason(
+    "DATABASE_NOT_READY",
+    "ENVIRONMENT_FAILURE",
+    extra.check ?? "runtime",
+    "Database/service was not ready before data setup or startup",
+    detail,
+    [
+      "Inspect dependency startup logs and readiness settings.",
+      "Confirm the dependency command binds the configured port and is reachable inside the sandbox.",
+      "Ensure the dependency has enough startup time for the current machine and image.",
+    ],
+    { ...extra, stage: extra.stage ?? "runtime" }
+  );
+}
+
+function databaseIsolationReason(detail: string, extra: Partial<FailureReason> = {}): FailureReason {
+  return baseReason(
+    "DATABASE_ISOLATION_UNSAFE",
+    "SECURITY_UNRESOLVED",
+    extra.check ?? "data",
+    "Baseline and candidate data isolation is not guaranteed",
+    detail,
+    ["Use per-ref disposable database containers or per-ref data directories and verify cleanup before trusting verification."],
+    { ...extra, stage: extra.stage ?? "data" }
+  );
+}
+
 export function classifyStartFailureText(
   message: string,
   options: { ref?: RefName; commandId?: string | null; stage?: string } = {}
 ): FailureReason {
   const text = clean(message);
+  const { rawCode, body } = splitCodedMessage(text);
+  const codedExtra = {
+    ref: options.ref,
+    commandId: options.commandId ?? null,
+    stage: options.stage ?? "runtime",
+    ...(rawCode ? { rawCode } : {}),
+  } as Partial<FailureReason>;
+  if (rawCode === "MIGRATION_COMMAND_FAILED" || rawCode === "SEED_COMMAND_FAILED") {
+    return dataCommandFailedReason(rawCode, body || text, codedExtra);
+  }
+  if (rawCode === "MIGRATION_REQUIRED_NOT_CONFIGURED" || rawCode === "SEED_REQUIRED_NOT_CONFIGURED") {
+    return dataRequiredReason(rawCode, body || text, codedExtra);
+  }
+  if (rawCode === "DATABASE_NOT_READY") return databaseNotReadyReason(body || text, codedExtra);
+  if (rawCode === "DATABASE_ISOLATION_UNSAFE") return databaseIsolationReason(body || text, codedExtra);
   const envKey = extractEnvironmentKey(text);
   if (envKey) {
     return missingEnvReason(
@@ -189,6 +274,14 @@ export function classifyBlockerMessage(
     const key = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(body)?.[1] ?? "environment variable";
     return missingEnvReason(key, message.trim(), { ...extra, check: "plan" });
   }
+  if (rawCode === "MIGRATION_REQUIRED_NOT_CONFIGURED" || rawCode === "SEED_REQUIRED_NOT_CONFIGURED") {
+    return dataRequiredReason(rawCode, body || message.trim(), extra);
+  }
+  if (rawCode === "MIGRATION_COMMAND_FAILED" || rawCode === "SEED_COMMAND_FAILED") {
+    return dataCommandFailedReason(rawCode, body || message.trim(), extra);
+  }
+  if (rawCode === "DATABASE_NOT_READY") return databaseNotReadyReason(body || message.trim(), extra);
+  if (rawCode === "DATABASE_ISOLATION_UNSAFE") return databaseIsolationReason(body || message.trim(), extra);
   if (rawCode === "EXTERNAL_SERVICE_REQUIRED") {
     const services = body
       .replace(/\s+detected.*$/i, "")
@@ -307,6 +400,17 @@ function classifyDiagnostic(diagnostic: SetupDiagnostic): FailureReason | undefi
   if (code === "PLAN_BLOCKER") return classifyBlockerMessage(diagnostic.message, base);
   if (code === "ENV_CONFIGURATION_REQUIRED") return classifyBlockerMessage(diagnostic.message, base);
   if (code === "EXTERNAL_SERVICE_REQUIRED") return classifyBlockerMessage(diagnostic.message, base);
+  if (
+    code === "MIGRATION_REQUIRED_NOT_CONFIGURED" ||
+    code === "SEED_REQUIRED_NOT_CONFIGURED" ||
+    code === "MIGRATION_COMMAND_FAILED" ||
+    code === "SEED_COMMAND_FAILED" ||
+    code === "DATABASE_NOT_READY" ||
+    code === "DATABASE_ISOLATION_UNSAFE"
+  ) {
+    const codedMessage = diagnostic.message.startsWith(`${code}:`) ? diagnostic.message : `${code}: ${diagnostic.message}`;
+    return classifyBlockerMessage(codedMessage, base);
+  }
   if (code === "RUNTIME_START_FAILED") return classifyStartFailureText(diagnostic.message, base);
   if (code === "SMOKE_SECRET_MISSING") {
     const names = diagnostic.message.replace(/^.*not set:\s*/i, "").trim();
