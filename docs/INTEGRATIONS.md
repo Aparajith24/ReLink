@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
-      - uses: Aparajith24/ReLink/action@master
+      - uses: Aparajith24/ReLink/action@v0.1.1
         with:
           config: relink.config.json   # optional; supplies project, commands, runtime, probes
           project: .
@@ -34,7 +34,7 @@ Requirements:
 - `pull-requests: write` for PR comments (comments are skipped for fork PRs where the token is read-only).
 - The Action installs Bun (default `1.4.4`), Java 21, Node 22 and Python 3.
 - With default `executor: docker`, the Action builds the sandbox images before verification; use `network: registry` (explicit opt-in) when package downloads are needed, or `executor: local` for trusted runner-only execution.
-- Pin examples to a version tag or full commit SHA once a new release tag is cut.
+- Action examples are pinned to git tag `v0.1.1`.
 
 ## Maven plugin
 
@@ -49,7 +49,7 @@ mvn com.relink:relink-maven-plugin:0.1.0:verify \
 
 The plugin invokes `npx --yes relink-cli` by default (override `-Drelink.command=...`) and writes `target/relink-report.md`, `target/relink-summary.json` and `target/relink-evidence.json` (or the `relink.evidence` override). Parameters include `relink.config`, `relink.base`, `relink.candidate`, `relink.project`, `relink.ecosystem`, `relink.executor`, `relink.network`, `relink.evidence`, `relink.failOnRegression` and `relink.failOnUnverified`.
 
-The npm package name is `relink-cli` because `relink` is already claimed on the public registry; publishing has not been performed and registry availability must be rechecked before publish.
+The npm package name is `relink-cli` because `relink` is already claimed on the public registry.
 
 ## npm packaging
 

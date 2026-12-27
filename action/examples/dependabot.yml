@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: Aparajith24/ReLink/action@master
+      - uses: Aparajith24/ReLink/action@v0.1.1
         with:
           project: .
           base: ${{ github.event.pull_request.base.sha }}
