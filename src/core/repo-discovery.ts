@@ -15,6 +15,7 @@ import { deriveNodeProbes, derivePythonProbes } from "../adapters/probes.js";
 import { analyzeJavaSources } from "../java-source-analyzer.js";
 import { AUTO_PROVISIONED_SERVICES, provisionAutoServices } from "./database-providers.js";
 import { detectDataLifecycle } from "./data-lifecycle.js";
+import { discoverExternalRequirements, type ExternalRequirement } from "./external-dependencies.js";
 import { classifyBlockerMessages } from "./failure-reasons.js";
 
 export class DiscoveryError extends Error {
@@ -72,6 +73,7 @@ export interface DiscoveredProject {
   requiredServices: string[];
   needsNetwork: boolean;
   executionImage?: string;
+  externalRequirements?: ExternalRequirement[];
   evidence: string[];
   warnings: string[];
   blockers: string[];
@@ -87,6 +89,7 @@ export interface RepositoryProfile {
   requiredServices: string[];
   scannedFiles: number;
   scanTruncated: boolean;
+  externalRequirements?: ExternalRequirement[];
   warnings: string[];
   blockers: string[];
   failureReasons?: FailureReason[];
@@ -721,6 +724,14 @@ function buildNodeCandidate(
   evidence.push(...dataLifecycle.evidence);
   warnings.push(...dataLifecycle.warnings);
   blockers.push(...dataLifecycle.blockers);
+  const externalRequirements = discoverExternalRequirements({
+    repo,
+    projectPath,
+    files: files.filter((file) => relativeInProject(projectPath, file)).map((file) => pathInProject(projectPath, file)),
+    envKeys,
+    requiredEnvKeys,
+    services,
+  });
   const hasDeps = nodePackageHasDependencies(manifest);
   const needsNetwork = hasDeps || fs.existsSync(path.join(projectDir, "package-lock.json")) || fs.existsSync(path.join(projectDir, "pnpm-lock.yaml")) || fs.existsSync(path.join(projectDir, "yarn.lock")) || fs.existsSync(path.join(projectDir, "bun.lock")) || fs.existsSync(path.join(projectDir, "bun.lockb"));
   return {
@@ -744,6 +755,7 @@ function buildNodeCandidate(
       ...(Object.keys(autoRuntime.env).length > 0 ? { env: autoRuntime.env } : {}),
       ...(dataLifecycle.data ? { data: dataLifecycle.data } : {}),
     },
+    ...(externalRequirements.length > 0 ? { externalRequirements } : {}),
     verification: {
       requireBuild: Boolean(
         commands.build ||
@@ -1029,6 +1041,14 @@ function buildPythonCandidate(
   evidence.push(...dataLifecycle.evidence);
   warnings.push(...dataLifecycle.warnings);
   blockers.push(...dataLifecycle.blockers);
+  const externalRequirements = discoverExternalRequirements({
+    repo,
+    projectPath,
+    files: localFiles.map((file) => pathInProject(projectPath, file)),
+    envKeys,
+    requiredEnvKeys,
+    services,
+  });
   const needsNetwork = Boolean(commands.install) || hasRequirements || hasPyproject;
   return {
     path: projectPath,
@@ -1049,6 +1069,7 @@ function buildPythonCandidate(
       ...(Object.keys(autoRuntime.env).length > 0 ? { env: autoRuntime.env } : {}),
       ...(dataLifecycle.data ? { data: dataLifecycle.data } : {}),
     },
+    ...(externalRequirements.length > 0 ? { externalRequirements } : {}),
     verification: {
       requireBuild: true,
       requireTests: testFiles.length > 0,
@@ -1220,6 +1241,14 @@ function buildJavaCandidate(
   const javaEvidence = [`manifest:${manifestFile}`, `buildSystem:${buildSystem}`, ...dataLifecycle.evidence];
   warnings.push(...dataLifecycle.warnings);
   blockers.push(...dataLifecycle.blockers);
+  const externalRequirements = discoverExternalRequirements({
+    repo,
+    projectPath,
+    files: files.filter((file) => relativeInProject(projectPath, file)).map((file) => pathInProject(projectPath, file)),
+    envKeys,
+    requiredEnvKeys,
+    services,
+  });
   return {
     path: projectPath,
     ecosystem: "java-spring",
@@ -1239,6 +1268,7 @@ function buildJavaCandidate(
       ...(Object.keys(autoRuntime.env).length > 0 ? { env: autoRuntime.env } : {}),
       ...(dataLifecycle.data ? { data: dataLifecycle.data } : {}),
     },
+    ...(externalRequirements.length > 0 ? { externalRequirements } : {}),
     verification: {
       requireBuild: true,
       requireTests: testFiles.length > 0,
@@ -1353,6 +1383,7 @@ export function discoverRepository(options: DiscoveryOptions): RepositoryProfile
     requiredServices: selected.requiredServices,
     scannedFiles: files.length,
     scanTruncated: scanned.truncated,
+    ...(selected.externalRequirements ? { externalRequirements: selected.externalRequirements } : {}),
     warnings: Array.from(new Set(warnings)),
     blockers: uniqueBlockers,
     failureReasons: classifyBlockerMessages(uniqueBlockers),
