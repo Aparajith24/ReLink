@@ -411,3 +411,239 @@ server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
     expect(failed.evidence.policy.failureReasons?.some((reason) => reason.code === "APPLICATION_FAILED_TO_START")).toBe(true);
   }, 60_000);
 });
+
+describe("runtime data lifecycle", () => {
+  test("runs migration and seed commands per ref and detects candidate-only migration failure", async () => {
+    const root = tempDir("relink-data-lifecycle-");
+    const repo = path.join(root, "repo");
+    initGitRepo(
+      repo,
+      {
+        "package.json": JSON.stringify({ name: "data-app", version: "1.0.0", type: "module" }),
+        "server.js": `import fs from "node:fs";
+import http from "node:http";
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/seeded") {
+    try { res.writeHead(200); res.end(fs.readFileSync("seeded.txt", "utf8").trim()); }
+    catch { res.writeHead(500); res.end("not seeded"); }
+    return;
+  }
+  res.writeHead(404); res.end("not found");
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`,
+        "migrate.js": `import fs from "node:fs";
+if (fs.existsSync("candidate-only.txt")) { console.error("migration failed"); process.exit(2); }
+fs.writeFileSync("migrated.txt", "migrated");
+`,
+        "seed.js": `import fs from "node:fs";
+if (!fs.existsSync("migrated.txt")) process.exit(3);
+fs.writeFileSync("seeded.txt", "seeded");
+`,
+        "test/smoke.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.ok(true));`,
+      },
+      "baseline"
+    );
+    createBranch(repo, "upgrade-ok");
+    commitFiles(repo, { "package.json": JSON.stringify({ name: "data-app", version: "1.0.1", type: "module" }) }, "upgrade ok");
+    createBranch(repo, "upgrade-broken");
+    commitFiles(repo, { "candidate-only.txt": "break migration\n", "package.json": JSON.stringify({ name: "data-app", version: "1.0.2", type: "module" }) }, "upgrade broken");
+    checkout(repo, "main");
+
+    const base = {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      execution: { mode: "local" as const },
+      commands: {
+        install: [],
+        build: ["node", "--check", "server.js"],
+        test: ["node", "--test", "test/smoke.test.mjs"],
+      },
+      probes: [
+        { name: "health", method: "GET", path: "/health" },
+        { name: "seeded", method: "GET", path: "/seeded" },
+      ],
+      verification: { requireRuntimeProbes: true },
+      outputs: {
+        report: "out/report.md",
+        summary: "out/summary.json",
+        evidence: "out/evidence.json",
+        artifactsDir: "out/artifacts",
+      },
+    };
+
+    const okConfig = loadConfig({
+      cli: {
+        configPath: writeConfig(path.join(root, "ok.json"), {
+          ...base,
+          candidate: "upgrade-ok",
+          runtime: {
+            command: ["node", "server.js"],
+            readyPath: "/health",
+            startupTimeoutMs: 5000,
+            probeTimeoutMs: 2000,
+            data: {
+              reset: "per-ref",
+              migrate: [["node", "migrate.js"]],
+              seed: [["node", "seed.js"]],
+            },
+          },
+        }),
+      },
+      cwd: root,
+    });
+    const okResult = await runVerification({ config: okConfig, mode: "real" });
+    expect(okResult.evidence.policy.decision).toBe("VERIFIED");
+    expect(okResult.evidence.commands.filter((command) => command.label === "runtime-migrate-1")).toHaveLength(2);
+    expect(okResult.evidence.commands.filter((command) => command.label === "runtime-seed-1")).toHaveLength(2);
+    expect(okResult.evidence.probes.some((probe) => probe.probe.name === "seeded" && probe.status === "PASS")).toBe(true);
+    expect(okResult.evidence.plan?.services.data?.reset).toBe("per-ref");
+    expect(okResult.evidence.plan?.services.startupRequirements.join(" ")).toContain("data lifecycle: reset=per-ref");
+
+    const brokenConfig = loadConfig({
+      cli: {
+        configPath: writeConfig(path.join(root, "broken.json"), {
+          ...base,
+          candidate: "upgrade-broken",
+          runtime: {
+            command: ["node", "server.js"],
+            readyPath: "/health",
+            startupTimeoutMs: 5000,
+            probeTimeoutMs: 2000,
+            data: {
+              reset: "per-ref",
+              migrate: [["node", "migrate.js"]],
+              seed: [["node", "seed.js"]],
+            },
+          },
+        }),
+      },
+      cwd: root,
+    });
+    const brokenResult = await runVerification({ config: brokenConfig, mode: "real" });
+    expect(brokenResult.evidence.policy.decision).toBe("REGRESSION");
+    expect(brokenResult.evidence.policy.failureReasons?.some((reason) => reason.code === "MIGRATION_COMMAND_FAILED")).toBe(true);
+    expect(brokenResult.evidence.probes.filter((probe) => probe.ref === "candidate").every((probe) => probe.status === "UNVERIFIED")).toBe(true);
+
+    const alwaysFailConfig = loadConfig({
+      cli: {
+        configPath: writeConfig(path.join(root, "always-fail.json"), {
+          ...base,
+          candidate: "upgrade-ok",
+          runtime: {
+            command: ["node", "server.js"],
+            readyPath: "/health",
+            startupTimeoutMs: 5000,
+            probeTimeoutMs: 2000,
+            data: {
+              reset: "per-ref",
+              migrate: [["node", "-e", "process.exit(2)"]],
+            },
+          },
+        }),
+      },
+      cwd: root,
+    });
+    const alwaysFailResult = await runVerification({ config: alwaysFailConfig, mode: "real" });
+    expect(alwaysFailResult.evidence.policy.decision).not.toBe("REGRESSION");
+    expect(alwaysFailResult.evidence.policy.decision).not.toBe("VERIFIED");
+    expect(alwaysFailResult.evidence.policy.failureReasons?.some((reason) => reason.code === "MIGRATION_COMMAND_FAILED")).toBe(true);
+
+    const seedFailConfig = loadConfig({
+      cli: {
+        configPath: writeConfig(path.join(root, "seed-fail.json"), {
+          ...base,
+          candidate: "upgrade-ok",
+          runtime: {
+            command: ["node", "server.js"],
+            readyPath: "/health",
+            startupTimeoutMs: 5000,
+            probeTimeoutMs: 2000,
+            data: {
+              reset: "per-ref",
+              migrate: [["node", "migrate.js"]],
+              seed: [["node", "-e", "process.exit(2)"]],
+            },
+          },
+        }),
+      },
+      cwd: root,
+    });
+    const seedFailResult = await runVerification({ config: seedFailConfig, mode: "real" });
+    expect(seedFailResult.evidence.policy.decision).not.toBe("REGRESSION");
+    expect(seedFailResult.evidence.policy.decision).not.toBe("VERIFIED");
+    expect(seedFailResult.evidence.policy.failureReasons?.some((reason) => reason.code === "SEED_COMMAND_FAILED")).toBe(true);
+  }, 90_000);
+
+  test("gives baseline and candidate isolated database data directories and cleans them up", async () => {
+    const root = tempDir("relink-data-isolation-");
+    const repo = path.join(root, "repo");
+    initGitRepo(
+      repo,
+      {
+        "package.json": JSON.stringify({ name: "isolation-app", version: "1.0.0", type: "module" }),
+        "dep.js": `import fs from "node:fs";
+import net from "node:net";
+const dataDir = process.env.RELINK_PGDATA;
+if (dataDir) fs.mkdirSync(dataDir, { recursive: true });
+console.log("DATA_DIR=" + dataDir);
+net.createServer((socket) => socket.end()).listen(Number(process.env.DEP_PORT), "127.0.0.1");
+`,
+        "server.js": `import http from "node:http";
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
+  res.writeHead(404); res.end();
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`,
+        "test/smoke.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.ok(true));`,
+      },
+      "baseline"
+    );
+    createBranch(repo, "upgrade");
+    commitFiles(repo, { "package.json": JSON.stringify({ name: "isolation-app", version: "1.0.1", type: "module" }) }, "upgrade");
+    checkout(repo, "main");
+
+    const configPath = writeConfig(path.join(root, "config.json"), {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      candidate: "upgrade",
+      execution: { mode: "local" },
+      commands: { install: [], build: ["node", "--check", "server.js"], test: ["node", "--test", "test/smoke.test.mjs"] },
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        startupTimeoutMs: 5000,
+        probeTimeoutMs: 2000,
+        dependencies: [
+          { name: "postgres", command: ["node", "dep.js"], portEnv: "DEP_PORT", readiness: { type: "tcp" }, startupTimeoutMs: 5000 },
+        ],
+      },
+      probes: [{ name: "health", method: "GET", path: "/health" }],
+      verification: { requireRuntimeProbes: true },
+      outputs: { report: "out/report.md", summary: "out/summary.json", evidence: "out/evidence.json", artifactsDir: "out/artifacts" },
+    });
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    const result = await runVerification({ config, mode: "real" });
+    expect(result.evidence.policy.decision).toBe("VERIFIED");
+
+    const depCommands = result.evidence.commands.filter((command) => command.label === "runtime-dependency-postgres");
+    expect(depCommands).toHaveLength(2);
+    const dataDirs = depCommands.map((command) => {
+      expect(command.logArtifact).toBeDefined();
+      const log = fs.readFileSync(command.logArtifact!, "utf8");
+      const pathMatch = /DATA_DIR=(\S+)/.exec(log);
+      expect(pathMatch).not.toBeNull();
+      return pathMatch![1];
+    });
+    expect(new Set(dataDirs).size).toBe(2);
+    for (const dir of dataDirs) expect(fs.existsSync(dir)).toBe(false);
+  }, 60_000);
+});

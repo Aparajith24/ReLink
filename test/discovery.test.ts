@@ -452,6 +452,108 @@ class DemoController {
     );
   });
 
+  test("discovers Node Prisma migration and seed commands", () => {
+    const repo = tempDir("relink-discover-prisma-");
+    writeFiles(repo, {
+      "package.json": JSON.stringify(
+        {
+          name: "prisma-app",
+          dependencies: { express: "^4.18.0", prisma: "^5.0.0", "@prisma/client": "^5.0.0" },
+          scripts: { start: "node server.js", "db:migrate": "prisma migrate deploy", "db:seed": "node prisma/seed.js" },
+        },
+        null,
+        2
+      ),
+      "server.js": `app.get("/health", handler);\n`,
+      "prisma/schema.prisma": "datasource db { provider = \"postgresql\" url = env(\"DATABASE_URL\") }\n",
+      "prisma/migrations/20260101_init/migration.sql": "CREATE TABLE items (id INT);\n",
+      "prisma/seed.js": "console.log('seed');\n",
+      ".env.example": "DATABASE_URL=postgres://localhost/app\n",
+    });
+    const profile = discoverRepository({ repo });
+    const selected = profile.projects[0];
+    expect(selected.ecosystem).toBe("node");
+    expect(selected.runtime.data).toEqual({
+      reset: "per-ref",
+      migrate: [["npm", "run", "db:migrate"]],
+      seed: [["npm", "run", "db:seed"]],
+    });
+    const discovered = buildAutoConfig(profile, { base: "main", candidate: "upgrade", repoValue: "." });
+    const runtime = discovered.config.runtime as Record<string, unknown>;
+    expect(runtime.data).toEqual(selected.runtime.data);
+    const normalized = loadConfig({ cli: {}, configObject: discovered.config, configDir: repo });
+    expect(normalized.runtime.data?.migrate).toEqual([["npm", "run", "db:migrate"]]);
+  });
+
+  test("discovers Django migrations and fixture seeding", () => {
+    const repo = tempDir("relink-discover-django-");
+    writeFiles(repo, {
+      "requirements.txt": "Django==5.0\n",
+      "manage.py": "import django\nfrom django.core.management import execute_from_command_line\n",
+      "app/urls.py": "urlpatterns = []\n",
+      "app/fixtures/users.json": "[{\"model\":\"auth.user\",\"pk\":1}]\n",
+    });
+    const profile = discoverRepository({ repo });
+    const selected = profile.projects[0];
+    expect(selected.ecosystem).toBe("python");
+    expect(selected.runtime.command).toEqual([
+      "python3",
+      "manage.py",
+      "runserver",
+      "0.0.0.0:8000",
+      "--noreload",
+    ]);
+    expect(selected.runtime.data).toEqual({
+      reset: "per-ref",
+      migrate: [["python3", "manage.py", "migrate", "--noinput"]],
+      seed: [["python3", "manage.py", "loaddata", "users"]],
+    });
+  });
+
+  test("records Spring Boot Flyway automatic data migration without inventing a command", () => {
+    const repo = tempDir("relink-discover-flyway-");
+    writeFiles(repo, {
+      "pom.xml": `<project><modelVersion>4.0.0</modelVersion><artifactId>demo</artifactId>
+<dependencies>
+  <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+  <dependency><groupId>org.flywaydb</groupId><artifactId>flyway-core</artifactId></dependency>
+</dependencies></project>\n`,
+      "src/main/resources/db/migration/V1__init.sql": "CREATE TABLE items (id INT);\n",
+      "src/main/java/com/acme/DemoController.java": `package com.acme;
+import org.springframework.web.bind.annotation.*;
+@RestController
+class DemoController { @GetMapping("/health") public String health() { return "ok"; } }\n`,
+    });
+    const profile = discoverRepository({ repo });
+    const selected = profile.projects[0];
+    expect(selected.runtime.data).toBeUndefined();
+    expect(selected.warnings.some((warning) => warning.startsWith("AUTO_DATA_MIGRATION"))).toBe(true);
+    expect(selected.evidence).toContain("src/main/resources/db/migration");
+  });
+
+  test("reports a blocker when Prisma seed data exists without a safe command", () => {
+    const repo = tempDir("relink-discover-seed-blocker-");
+    writeFiles(repo, {
+      "package.json": JSON.stringify(
+        {
+          name: "prisma-seed-app",
+          dependencies: { express: "^4.18.0", prisma: "^5.0.0" },
+          scripts: { start: "node server.js" },
+        },
+        null,
+        2
+      ),
+      "server.js": `app.get("/health", handler);\n`,
+      "prisma/schema.prisma": "datasource db { provider = \"postgresql\" url = env(\"DATABASE_URL\") }\n",
+      "prisma/seed.js": "console.log('seed');\n",
+      ".env.example": "DATABASE_URL=postgres://localhost/app\n",
+    });
+    const profile = discoverRepository({ repo });
+    expect(profile.blockers.some((entry) => entry.startsWith("SEED_REQUIRED_NOT_CONFIGURED"))).toBe(true);
+    const reasons = profile.failureReasons ?? [];
+    expect(reasons.some((reason) => reason.code === "SEED_REQUIRED_NOT_CONFIGURED")).toBe(true);
+  });
+
   test("rejects missing projects and parses discovery CLI flags", () => {
     const empty = tempDir("relink-discover-empty-");
     expect(() => discoverRepository({ repo: empty })).toThrow(DiscoveryError);

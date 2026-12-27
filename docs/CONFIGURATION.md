@@ -303,5 +303,19 @@ Point `outputs.evidence` at that directory (or copy evidence files there) to acc
 
 - `commands.setup` runs a fixture/setup command on every ref worktree before build/test (Node, Python, Java Maven and Gradle).
 - `runtime.env` supports explicit values and `${secret:NAME}` references mapped in `secrets` to host env vars. `runtime.port`/`portEnv`/`readyPath`/timeouts are per service.
-- `runtime.preStart` runs configured argv commands inside the sandbox after runtime dependencies are ready and before the app starts (for example migrations/seeding).
+- `runtime.data` is the typed per-ref data lifecycle:
+  ```json
+  {
+    "runtime": {
+      "data": {
+        "reset": "per-ref",
+        "migrate": [["node", "scripts/migrate.js"]],
+        "seed": [["node", "scripts/seed.js"]]
+      }
+    }
+  }
+  ```
+  `reset` defaults to `"per-ref"` and shared state is rejected. Migrations run before seeds, then legacy `runtime.preStart`, after configured dependencies are ready and before the app starts. Baseline and candidate each get a fresh database instance/data directory; local dependency data directories are removed during cleanup, and Docker containers are disposable per ref.
+- `runtime.preStart` remains a backward-compatible escape hatch for additional argv commands after dependencies are ready and before the app starts.
+- Discovery detects common migration/seed setups (Prisma, Sequelize, TypeORM, Knex, Drizzle, Django/Alembic, Flyway/Liquibase) and emits `runtime.data` only for deterministic, safe commands. Detected-but-unconfigured migration or seed requirements become `MIGRATION_REQUIRED_NOT_CONFIGURED` / `SEED_REQUIRED_NOT_CONFIGURED` blockers; Spring Boot auto-migration is reported as an explicit warning rather than a duplicate command.
 - Probes can be configured explicitly or derived from tests/routes/OpenAPI. Body-bearing probes (POST/PUT/PATCH/DELETE) must be configured explicitly; auto-derived probes are GET/HEAD only and skip templated paths (`:id`, `{id}`, `<id>`, `*`).

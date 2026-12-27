@@ -5,7 +5,7 @@ Relink is a TypeScript CLI with a language-neutral verification core and per-eco
 ## Components
 
 - `src/cli.ts` — argument parsing, discovery/auto-config/smoke/AI-planning flow, output paths and exit codes.
-- `src/core/` — configuration validation, run lifecycle, Git worktrees, local and Docker execution, runtime lifecycle, probes, policy, failure classification, evidence, reports, redaction, historical context and AI configuration planning.
+- `src/core/` — configuration validation, run lifecycle, Git worktrees, local and Docker execution, runtime lifecycle, per-ref data lifecycle discovery/execution, probes, policy, failure classification, evidence, reports, redaction, historical context and AI configuration planning.
 - `src/adapters/` — Node/TypeScript, Python, Java Maven/Spring and Java Gradle adapters.
 - `src/verification-engine.ts` and Java/Spring helpers — deep Maven/Spring analysis (bytecode/JAR linkage, bytecode indexing, Spring route graph, JaCoCo coverage, test-derived probes, generated JUnit probes).
 - `docker/` — sandbox images for Node 22, Python 3.9/3.12/3.14 and JDK 21/Maven/Gradle, plus local database bootstrap helpers.
@@ -21,7 +21,7 @@ Relink is a TypeScript CLI with a language-neutral verification core and per-eco
 2. Build a verification plan (`relink.plan.v1`) before expensive execution; surface blockers.
 3. Create detached Git worktrees for baseline and candidate refs; initialize submodules where present.
 4. Prepare environments and execute build/test commands in the selected executor.
-5. For service projects, run the staged runtime lifecycle: prepare → start → readiness → probes → logs → stop → cleanup.
+5. For service projects, run the staged runtime lifecycle: prepare dependencies → migrate/seed (`runtime.data`, per-ref) → start → readiness → probes → logs → stop → cleanup.
 6. Compare baseline and candidate checks and classify failures.
 7. Write reports, summary JSON, evidence JSON, behavior graph and hashed command logs.
 
@@ -54,7 +54,7 @@ Anything not listed is not claimed as supported.
 - **Evidence JSON** (`relink.evidence.v1`) — run/commit/config/execution metadata, commands with exit code/timing/hashes/log refs, tests, probes with assertion results, repeated samples and latency stats, runtime lifecycle stages, route evidence, historical context (`relink.history.v1`), limitations, policy and typed `relink.behavior-graph.v1`.
 - **Command logs** — under `<artifactsDir>/<runId>/logs/`; secrets redacted; response bodies are not stored (status/body hash/byte count only). Configured assertion actual values are recorded in evidence JSON (known secrets redacted).
 
-If orchestration fails, worktrees/containers are cleaned up, a `relink.failure.v1` record is written and persisted logs are preserved.
+If orchestration fails, worktrees/containers and per-ref local database data directories are cleaned up, a `relink.failure.v1` record is written and persisted logs are preserved. Database migration/seed failures are classified separately (`MIGRATION_COMMAND_FAILED`, `SEED_COMMAND_FAILED`, `MIGRATION_REQUIRED_NOT_CONFIGURED`, `SEED_REQUIRED_NOT_CONFIGURED`) and do not become candidate regressions when the same failure exists on baseline.
 
 ## Demo fixture
 

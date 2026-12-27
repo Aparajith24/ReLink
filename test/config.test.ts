@@ -357,6 +357,66 @@ describe("explicit configuration validation", () => {
     ).toThrow(/--project cannot be overridden/);
   });
 
+  test("validates typed runtime.data migration and seed commands", () => {
+    const root = fixture();
+    const configPath = writeConfig(path.join(root, "runtime-data.json"), baseConfig({
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        data: {
+          reset: "per-ref",
+          migrate: [["node", "scripts/migrate.js"]],
+          seed: [["node", "scripts/seed.js"]],
+        },
+      },
+    }));
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    expect(config.runtime.data).toEqual({
+      reset: "per-ref",
+      migrate: [["node", "scripts/migrate.js"]],
+      seed: [["node", "scripts/seed.js"]],
+    });
+
+    const defaultReset = writeConfig(path.join(root, "runtime-data-default-reset.json"), baseConfig({
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        data: { migrate: [["node", "scripts/migrate.js"]] },
+      },
+    }));
+    expect(loadConfig({ cli: { configPath: defaultReset }, cwd: root }).runtime.data).toEqual({
+      reset: "per-ref",
+      migrate: [["node", "scripts/migrate.js"]],
+    });
+
+    const sharedReset = writeConfig(path.join(root, "runtime-data-shared.json"), baseConfig({
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        data: { reset: "shared", migrate: [["node", "scripts/migrate.js"]] },
+      },
+    }));
+    expect(() => loadConfig({ cli: { configPath: sharedReset }, cwd: root })).toThrow(/reset must be "per-ref"/);
+
+    const emptyData = writeConfig(path.join(root, "runtime-data-empty.json"), baseConfig({
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        data: { reset: "per-ref" },
+      },
+    }));
+    expect(() => loadConfig({ cli: { configPath: emptyData }, cwd: root })).toThrow(/at least one migrate or seed command/);
+
+    const shellData = writeConfig(path.join(root, "runtime-data-shell.json"), baseConfig({
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        data: { migrate: [["sh", "-c", "echo migrate"]] },
+      },
+    }));
+    expect(() => loadConfig({ cli: { configPath: shellData }, cwd: root })).toThrow(/shell interpreters are not allowed/);
+  });
+
   test("validates runtime.preStart migration and seed commands", () => {
     const root = fixture();
     const configPath = writeConfig(path.join(root, "runtime-pre-start.json"), baseConfig({
