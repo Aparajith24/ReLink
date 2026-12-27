@@ -319,3 +319,52 @@ Point `outputs.evidence` at that directory (or copy evidence files there) to acc
 - `runtime.preStart` remains a backward-compatible escape hatch for additional argv commands after dependencies are ready and before the app starts.
 - Discovery detects common migration/seed setups (Prisma, Sequelize, TypeORM, Knex, Drizzle, Django/Alembic, Flyway/Liquibase) and emits `runtime.data` only for deterministic, safe commands. Detected-but-unconfigured migration or seed requirements become `MIGRATION_REQUIRED_NOT_CONFIGURED` / `SEED_REQUIRED_NOT_CONFIGURED` blockers; Spring Boot auto-migration is reported as an explicit warning rather than a duplicate command.
 - Probes can be configured explicitly or derived from tests/routes/OpenAPI. Body-bearing probes (POST/PUT/PATCH/DELETE) must be configured explicitly; auto-derived probes are GET/HEAD only and skip templated paths (`:id`, `{id}`, `<id>`, `*`).
+
+## Auth fixtures and external services
+
+Auth fixtures let protected probes authenticate without hardcoding tokens in configuration:
+
+```json
+{
+  "secrets": {
+    "TEST_USER_EMAIL": { "fromEnv": "RELINK_TEST_EMAIL" },
+    "TEST_USER_PASSWORD": { "fromEnv": "RELINK_TEST_PASSWORD" }
+  },
+  "auth": {
+    "default": {
+      "login": {
+        "method": "POST",
+        "path": "/api/login",
+        "headers": { "content-type": "application/json" },
+        "body": "{\"email\":\"${secret:TEST_USER_EMAIL}\",\"password\":\"${secret:TEST_USER_PASSWORD}\"}",
+        "tokenPath": "$.token",
+        "header": "Authorization",
+        "scheme": "Bearer"
+      }
+    }
+  },
+  "probes": [
+    { "name": "me", "method": "GET", "path": "/api/me", "auth": "default" }
+  ]
+}
+```
+
+- `probe.auth` must reference a defined fixture.
+- `login.path` is an absolute path, `login.tokenPath` is a JSONPath, and `header`/`scheme` default to `Authorization` and `Bearer`.
+- Each ref performs its own login against its own service instance; tokens are never shared between baseline and candidate.
+- Credentials and extracted tokens are redacted from logs, evidence and reports.
+- If login fails, protected probes are `UNVERIFIED`; a candidate-only login failure while baseline succeeds is reported as a regression, and the same failure on both refs is treated as pre-existing/environment failure.
+
+External requirements are inventoried during discovery (`.env.example`, source, manifests and compose files) and exposed in `relink.repo-profile.v1` as `externalRequirements` with `auto-provisioned`, `safe-local-default`, `user-required` or `unsupported` classification.
+
+For explicit configuration, user-required external services can be declared and checked before worktrees are created:
+
+```json
+{
+  "externalServices": [
+    { "name": "stripe", "requiredEnv": ["STRIPE_API_KEY"], "mode": "user-required" }
+  ]
+}
+```
+
+Modes are `user-required` (missing required env variables abort before execution), `mock` (explicit local mock configuration), and `disabled`. Relink never invents credentials or automatically mocks external SaaS APIs.

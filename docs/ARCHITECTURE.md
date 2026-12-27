@@ -5,7 +5,7 @@ Relink is a TypeScript CLI with a language-neutral verification core and per-eco
 ## Components
 
 - `src/cli.ts` — argument parsing, discovery/auto-config/smoke/AI-planning flow, output paths and exit codes.
-- `src/core/` — configuration validation, run lifecycle, Git worktrees, local and Docker execution, runtime lifecycle, per-ref data lifecycle discovery/execution, probes, policy, failure classification, evidence, reports, redaction, historical context and AI configuration planning.
+- `src/core/` — configuration validation, run lifecycle, Git worktrees, local and Docker execution, runtime lifecycle, per-ref data lifecycle discovery/execution, external dependency inventory, auth fixture execution, probes, policy, failure classification, evidence, reports, redaction, historical context and AI configuration planning.
 - `src/adapters/` — Node/TypeScript, Python, Java Maven/Spring and Java Gradle adapters.
 - `src/verification-engine.ts` and Java/Spring helpers — deep Maven/Spring analysis (bytecode/JAR linkage, bytecode indexing, Spring route graph, JaCoCo coverage, test-derived probes, generated JUnit probes).
 - `docker/` — sandbox images for Node 22, Python 3.9/3.12/3.14 and JDK 21/Maven/Gradle, plus local database bootstrap helpers.
