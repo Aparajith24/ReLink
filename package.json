@@ -11,7 +11,7 @@
     "relink": "bun run src/cli.ts",
     "build:npm": "bun build src/cli.ts --target=node --format=esm --outfile=dist/cli.js && node scripts/postbuild-npm.mjs",
     "prepack": "bun run build:npm",
-    "docker:build": "bash scripts/build-docker.sh",
+    "docker:build": "node scripts/build-docker.mjs",
     "typecheck": "tsc --noEmit",
     "test:unit": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/history.test.ts test/pipeline.test.ts test/services.test.ts test/discovery.test.ts test/smoke.test.ts test/ai-config.test.ts",
     "check": "bun run typecheck && bun run test"
@@ -21,11 +21,17 @@
     "typescript": "^5.7.0"
   },
   "bin": {
-    "relink": "dist/cli.js"
+    "relink": "dist/cli.js",
+    "relink-docker": "scripts/build-docker.mjs"
   },
   "files": [
     "dist",
     "tools",
+    "docker",
+    "java-service/pom.xml",
+    "java-service/src",
+    "scripts/build-docker.mjs",
+    "docs",
     "README.md",
     "LICENSE",
     "NOTICE"

@@ -137,7 +137,10 @@ runs:
         if [ "$FAIL_ON_UNVERIFIED" = "true" ]; then
           args+=(--fail-on-unverified)
         fi
+        set +e
         bun run src/cli.ts "${args[@]}"
+        status=$?
+        set -e
         echo "report=$OUT_PATH" >> "$GITHUB_OUTPUT"
         echo "evidence=$EVIDENCE_PATH" >> "$GITHUB_OUTPUT"
         if [ -f "$SUMMARY_PATH" ]; then
@@ -145,6 +148,7 @@ runs:
         else
           echo "regressions=0" >> "$GITHUB_OUTPUT"
         fi
+        exit "$status"
 
     - uses: actions/upload-artifact@v7
       if: always()
@@ -157,7 +161,7 @@ runs:
         if-no-files-found: warn
 
     - name: Comment the report on the pull request
-      if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' }}
+      if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}

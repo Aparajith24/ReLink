@@ -15,8 +15,7 @@ hs_err_pid*
 .idea/
 *.iml
 
-# Local documentation & generated reports
-docs/
+# Editor config
 .vscode/
 relink-vals
 
