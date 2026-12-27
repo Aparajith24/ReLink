@@ -647,3 +647,176 @@ server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
     for (const dir of dataDirs) expect(fs.existsSync(dir)).toBe(false);
   }, 60_000);
 });
+
+describe("auth fixtures and external services", () => {
+  test("authenticates protected probes and redacts tokens and credentials from evidence", async () => {
+    const root = tempDir("relink-auth-");
+    const repo = path.join(root, "repo");
+    const server = `import http from "node:http";
+const server = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (chunk) => { body += chunk; });
+  req.on("end", () => {
+    if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
+    if (req.url === "/api/login" && req.method === "POST") {
+      const parsed = JSON.parse(body || "{}");
+      if (parsed.email === process.env.TEST_USER_EMAIL && parsed.password === process.env.TEST_USER_PASSWORD) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ token: "issued-token-123" }));
+        return;
+      }
+      res.writeHead(401); res.end("unauthorized"); return;
+    }
+    if (req.url === "/api/me") {
+      if (req.headers.authorization === "Bearer issued-token-123") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ user: "test@example.com" }));
+        return;
+      }
+      res.writeHead(401); res.end("unauthorized"); return;
+    }
+    res.writeHead(404); res.end("not found");
+  });
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`;
+    initGitRepo(
+      repo,
+      {
+        "package.json": JSON.stringify({ name: "auth-app", version: "1.0.0", type: "module" }),
+        "server.js": server,
+        "test/smoke.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.ok(true));`,
+      },
+      "baseline"
+    );
+    createBranch(repo, "upgrade-auth-ok");
+    commitFiles(repo, { "package.json": JSON.stringify({ name: "auth-app", version: "1.0.1", type: "module" }) }, "upgrade ok");
+    createBranch(repo, "upgrade-auth-broken");
+    commitFiles(
+      repo,
+      {
+        "server.js": server.replace(
+          "if (parsed.email === process.env.TEST_USER_EMAIL && parsed.password === process.env.TEST_USER_PASSWORD) {",
+          "if (false) {"
+        ),
+        "package.json": JSON.stringify({ name: "auth-app", version: "1.0.2", type: "module" }),
+      },
+      "break login"
+    );
+    checkout(repo, "main");
+
+    const base = {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      execution: { mode: "local" as const },
+      commands: { install: [], build: ["node", "--check", "server.js"], test: ["node", "--test", "test/smoke.test.mjs"] },
+      secrets: {
+        TEST_USER_EMAIL: { fromEnv: "RELINK_TEST_EMAIL" },
+        TEST_USER_PASSWORD: { fromEnv: "RELINK_TEST_PASSWORD" },
+      },
+      auth: {
+        default: {
+          login: {
+            method: "POST",
+            path: "/api/login",
+            headers: { "content-type": "application/json" },
+            body: '{"email":"${secret:TEST_USER_EMAIL}","password":"${secret:TEST_USER_PASSWORD}"}',
+            tokenPath: "$.token",
+          },
+        },
+      },
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        startupTimeoutMs: 5000,
+        probeTimeoutMs: 2000,
+        env: {
+          TEST_USER_EMAIL: "${secret:TEST_USER_EMAIL}",
+          TEST_USER_PASSWORD: "${secret:TEST_USER_PASSWORD}",
+        },
+      },
+      probes: [
+        { name: "health", method: "GET", path: "/health" },
+        { name: "me", method: "GET", path: "/api/me", auth: "default" },
+      ],
+      verification: { requireRuntimeProbes: true },
+      outputs: { report: "out/report.md", summary: "out/summary.json", evidence: "out/evidence.json", artifactsDir: "out/artifacts" },
+    };
+    const hostEnv = {
+      RELINK_TEST_EMAIL: "test@example.com",
+      RELINK_TEST_PASSWORD: "test-password",
+    };
+
+    const okConfig = loadConfig({
+      cli: {
+        configPath: writeConfig(path.join(root, "ok.json"), { ...base, candidate: "upgrade-auth-ok" }),
+      },
+      cwd: root,
+    });
+    const okResult = await runVerification({ config: okConfig, mode: "real", hostEnv });
+    expect(okResult.evidence.policy.decision).toBe("VERIFIED");
+    expect(okResult.evidence.authFixtures?.map((fixture) => `${fixture.ref}:${fixture.name}:${fixture.status}`)).toEqual([
+      "baseline:default:PASS",
+      "candidate:default:PASS",
+    ]);
+    expect(okResult.evidence.probes.some((probe) => probe.probe.name === "me" && probe.status === "PASS")).toBe(true);
+    const persisted = `${JSON.stringify(okResult.evidence)}\n${okResult.reportMarkdown}`;
+    expect(persisted).not.toContain("issued-token-123");
+    expect(persisted).not.toContain("test-password");
+
+    const brokenConfig = loadConfig({
+      cli: {
+        configPath: writeConfig(path.join(root, "broken.json"), { ...base, candidate: "upgrade-auth-broken" }),
+      },
+      cwd: root,
+    });
+    const brokenResult = await runVerification({ config: brokenConfig, mode: "real", hostEnv });
+    expect(brokenResult.evidence.policy.decision).toBe("REGRESSION");
+    expect(brokenResult.evidence.authFixtures?.some((fixture) => fixture.ref === "candidate" && fixture.status === "FAIL")).toBe(true);
+    expect(brokenResult.evidence.policy.failureReasons?.some((reason) => reason.code === "AUTH_FIXTURE_FAILED")).toBe(true);
+    expect(
+      brokenResult.evidence.probes
+        .filter((probe) => probe.ref === "candidate" && probe.probe.name === "me")
+        .every((probe) => probe.status === "UNVERIFIED")
+    ).toBe(true);
+  }, 90_000);
+
+  test("blocks user-required external services before creating worktrees", async () => {
+    const root = tempDir("relink-external-preflight-");
+    const repo = path.join(root, "repo");
+    initGitRepo(
+      repo,
+      {
+        "package.json": JSON.stringify({ name: "external-app", version: "1.0.0", type: "module" }),
+        "server.js": `import http from "node:http";\nhttp.createServer((req, res) => { res.writeHead(200); res.end("ok"); }).listen(Number(process.env.PORT ?? "0"), "127.0.0.1");\n`,
+      },
+      "baseline"
+    );
+    createBranch(repo, "upgrade");
+    commitFiles(repo, { "package.json": JSON.stringify({ name: "external-app", version: "1.0.1", type: "module" }) }, "upgrade");
+    checkout(repo, "main");
+    const configPath = writeConfig(path.join(root, "config.json"), {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      candidate: "upgrade",
+      execution: { mode: "local" },
+      externalServices: [{ name: "stripe", requiredEnv: ["STRIPE_API_KEY"], mode: "user-required" }],
+      commands: { install: [], build: ["node", "--check", "server.js"] },
+      runtime: { command: ["node", "server.js"], readyPath: "/", port: 4317 },
+      probes: [{ name: "health", method: "GET", path: "/" }],
+      verification: { requireRuntimeProbes: true },
+      outputs: { report: "out/report.md", summary: "out/summary.json", evidence: "out/evidence.json", artifactsDir: "out/artifacts" },
+    });
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    await expect(runVerification({ config, mode: "real" })).rejects.toThrow(
+      /external service stripe requires environment variables: STRIPE_API_KEY/
+    );
+    expect(worktreeCount(repo)).toBe(1);
+  }, 60_000);
+});

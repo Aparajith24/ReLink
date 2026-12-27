@@ -554,6 +554,52 @@ class DemoController { @GetMapping("/health") public String health() { return "o
     expect(reasons.some((reason) => reason.code === "SEED_REQUIRED_NOT_CONFIGURED")).toBe(true);
   });
 
+  test("builds a structured external dependency inventory", () => {
+    const repo = tempDir("relink-discover-external-");
+    writeFiles(repo, {
+      "package.json": JSON.stringify(
+        {
+          name: "external-app",
+          dependencies: { express: "^4.18.0", pg: "^8.0.0" },
+          scripts: { start: "node server.js" },
+        },
+        null,
+        2
+      ),
+      "server.js": `app.get("/health", handler);\nconst key = process.env.API_KEY;\n`,
+      ".env.example": "DATABASE_URL=postgres://localhost/app\nJWT_SECRET=change-me\nSTRIPE_API_KEY=sk_test_x\nAPI_KEY=local-key\n",
+      "docker-compose.yml": "services:\n  db:\n    image: postgres:16\n",
+    });
+    const profile = discoverRepository({ repo });
+    const requirements = profile.externalRequirements ?? [];
+    expect(requirements).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: "DATABASE_URL",
+          kind: "database",
+          provisioning: "auto-provisioned",
+        }),
+        expect.objectContaining({
+          name: "JWT_SECRET",
+          kind: "auth",
+          provisioning: "safe-local-default",
+        }),
+        expect.objectContaining({
+          name: "STRIPE_API_KEY",
+          kind: "payment",
+          provisioning: "user-required",
+        }),
+        expect.objectContaining({
+          name: "API_KEY",
+          kind: "http-api",
+          provisioning: "user-required",
+        }),
+      ])
+    );
+    const database = requirements.find((entry) => entry.name === "DATABASE_URL");
+    expect(database?.evidence).toContain(".env.example");
+  });
+
   test("rejects missing projects and parses discovery CLI flags", () => {
     const empty = tempDir("relink-discover-empty-");
     expect(() => discoverRepository({ repo: empty })).toThrow(DiscoveryError);

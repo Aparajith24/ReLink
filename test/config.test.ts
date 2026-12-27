@@ -417,6 +417,68 @@ describe("explicit configuration validation", () => {
     expect(() => loadConfig({ cli: { configPath: shellData }, cwd: root })).toThrow(/shell interpreters are not allowed/);
   });
 
+  test("validates auth fixtures, probe auth references and external services", () => {
+    const root = fixture();
+    const configPath = writeConfig(path.join(root, "auth-config.json"), baseConfig({
+      auth: {
+        default: {
+          login: {
+            path: "/api/login",
+            headers: { "content-type": "application/json" },
+            body: '{"email":"test@example.com","password":"${secret:TEST_USER_PASSWORD}"}',
+            tokenPath: "$.token",
+          },
+        },
+      },
+      secrets: { TEST_USER_PASSWORD: { fromEnv: "RELINK_TEST_PASSWORD" } },
+      probes: [{ name: "me", method: "GET", path: "/api/me", auth: "default" }],
+      externalServices: [
+        { name: "stripe", requiredEnv: ["STRIPE_API_KEY"], mode: "user-required" },
+      ],
+    }));
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    expect(config.auth?.default.login).toEqual({
+      method: "POST",
+      path: "/api/login",
+      headers: { "content-type": "application/json" },
+      body: '{"email":"test@example.com","password":"${secret:TEST_USER_PASSWORD}"}',
+      tokenPath: "$.token",
+      header: "Authorization",
+      scheme: "Bearer",
+    });
+    expect(config.probes[0].auth).toBe("default");
+    expect(config.externalServices).toEqual([
+      { name: "stripe", requiredEnv: ["STRIPE_API_KEY"], mode: "user-required" },
+    ]);
+
+    const missingFixture = writeConfig(path.join(root, "auth-missing.json"), baseConfig({
+      probes: [{ name: "me", method: "GET", path: "/api/me", auth: "missing" }],
+    }));
+    expect(() => loadConfig({ cli: { configPath: missingFixture }, cwd: root })).toThrow(
+      /references undefined auth fixture missing/
+    );
+
+    const missingSecret = writeConfig(path.join(root, "auth-missing-secret.json"), baseConfig({
+      auth: { default: { login: { path: "/api/login", body: "${secret:NOT_DEFINED}", tokenPath: "$.token" } } },
+      probes: [{ name: "me", method: "GET", path: "/api/me", auth: "default" }],
+    }));
+    expect(() => loadConfig({ cli: { configPath: missingSecret }, cwd: root })).toThrow(
+      /references undefined secret NOT_DEFINED/
+    );
+
+    const badTokenPath = writeConfig(path.join(root, "auth-bad-token.json"), baseConfig({
+      auth: { default: { login: { path: "/api/login", tokenPath: "token" } } },
+    }));
+    expect(() => loadConfig({ cli: { configPath: badTokenPath }, cwd: root })).toThrow(/tokenPath is invalid/);
+
+    const badExternal = writeConfig(path.join(root, "external-bad-mode.json"), baseConfig({
+      externalServices: [{ name: "stripe", requiredEnv: ["STRIPE_API_KEY"], mode: "auto" }],
+    }));
+    expect(() => loadConfig({ cli: { configPath: badExternal }, cwd: root })).toThrow(
+      /mode must be user-required, mock or disabled/
+    );
+  });
+
   test("validates runtime.preStart migration and seed commands", () => {
     const root = fixture();
     const configPath = writeConfig(path.join(root, "runtime-pre-start.json"), baseConfig({
