@@ -600,6 +600,78 @@ class DemoController { @GetMapping("/health") public String health() { return "o
     expect(database?.evidence).toContain(".env.example");
   });
 
+  test("discovers a FastAPI app factory and src layout without misclassifying it as Flask", () => {
+    const repo = tempDir("relink-discover-fastapi-factory-");
+    writeFiles(repo, {
+      "requirements.txt": "fastapi==0.115.0\nuvicorn==0.30.6\n",
+      "src/app/main.py": `from fastapi import FastAPI\n\ndef create_app():\n    app = FastAPI()\n    @app.get("/health")\n    def health():\n        return {"ok": True}\n    return app\n\napp = create_app()\n`,
+    });
+    const profile = discoverRepository({ repo });
+    const selected = profile.projects[0];
+    expect(selected.ecosystem).toBe("python");
+    expect(selected.frameworkProfile?.primary).toBe("fastapi");
+    expect(selected.frameworkProfile?.support).toBe("runtime");
+    expect(selected.runtime.command).toEqual([
+      "uvicorn",
+      "app.main:app",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "8000",
+    ]);
+    expect(selected.runtime.probes.map((probe) => probe.path)).toContain("/health");
+  });
+
+  test("selects the Spring Boot module in a multi-module Maven repo and reads server settings", () => {
+    const repo = tempDir("relink-discover-maven-modules-");
+    writeFiles(repo, {
+      "pom.xml": `<project><modelVersion>4.0.0</modelVersion><packaging>pom</packaging><modules><module>service</module></modules></project>\n`,
+      "service/pom.xml": `<project><modelVersion>4.0.0</modelVersion><artifactId>service</artifactId>
+<dependencies>
+  <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+  <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-actuator</artifactId></dependency>
+</dependencies></project>\n`,
+      "service/src/main/resources/application.properties": "server.port=9090\nserver.servlet.context-path=/svc/\n",
+      "service/src/main/java/com/acme/Application.java": `package com.acme;\nimport org.springframework.boot.autoconfigure.SpringBootApplication;\n@SpringBootApplication\npublic class Application { public static void main(String[] args) {} }\n`,
+      "service/src/main/java/com/acme/DemoController.java": `package com.acme;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping("/api")\nclass DemoController { @GetMapping("/hello") public String hello() { return "ok"; } }\n`,
+    });
+    const profile = discoverRepository({ repo });
+    expect(profile.selectedProject).toBe("service");
+    const selected = profile.projects.find((project) => project.path === "service")!;
+    expect(selected.frameworkProfile?.primary).toBe("spring-boot");
+    expect(selected.runtime.port).toBe(9090);
+    expect(selected.runtime.command).toContain("-Dspring-boot.run.arguments=--server.port=9090");
+    expect(selected.runtime.readiness).toEqual({
+      type: "http",
+      path: "/svc/actuator/health",
+      expectedStatus: 200,
+    });
+    expect(selected.runtime.probes.map((probe) => probe.path)).toEqual(
+      expect.arrayContaining(["/svc/actuator/health", "/svc/api/hello"])
+    );
+  });
+
+  test("classifies an unsupported mobile framework explicitly", () => {
+    const repo = tempDir("relink-discover-unsupported-framework-");
+    writeFiles(repo, {
+      "package.json": JSON.stringify(
+        {
+          name: "mobile-app",
+          dependencies: { "react-native": "^0.74.0" },
+        },
+        null,
+        2
+      ),
+    });
+    const profile = discoverRepository({ repo });
+    const selected = profile.projects[0];
+    expect(selected.frameworkProfile?.support).toBe("unsupported");
+    expect(selected.frameworkProfile?.primary).toBe("react-native");
+    expect(selected.blockers.some((blocker) => blocker.startsWith("UNSUPPORTED_FRAMEWORK"))).toBe(true);
+    expect(selected.blockers.some((blocker) => blocker.startsWith("NO_RUNTIME_COMMAND"))).toBe(false);
+    expect(profile.failureReasons?.some((reason) => reason.code === "UNSUPPORTED_FRAMEWORK")).toBe(true);
+  });
+
   test("rejects missing projects and parses discovery CLI flags", () => {
     const empty = tempDir("relink-discover-empty-");
     expect(() => discoverRepository({ repo: empty })).toThrow(DiscoveryError);

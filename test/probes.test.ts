@@ -235,5 +235,38 @@ describe("framework and OpenAPI probe derivation", () => {
     expect(keys).not.toContain("POST /flask-post");
     expect(probes.some((probe) => probe.path.includes("<"))).toBe(false);
   });
+
+  test("composes mounted Node routers, Nest controller prefixes and Fastify route objects", () => {
+    const root = makeTempDir("relink-node-mounted-probes-");
+    tempDirs.push(root);
+    writeFiles(root, {
+      "server.js": `import itemsRouter from "./routes/items";\napp.use("/api", itemsRouter);\napp.get("/health", handler);\n`,
+      "routes/items.js": `router.get("/items", handler);\nrouter.post("/items", handler);\n`,
+      "orders.controller.ts": `@Controller("orders")\nclass Orders { @Get("list") list() {} @Head("/api/orders-head") head() {} }\n`,
+      "fastify-server.ts": `fastify.route({ method: "GET", url: "/fastify-items" });\n`,
+    });
+    const probes = deriveNodeProbes(root, []);
+    const keys = probes.map((probe) => `${probe.method} ${probe.path}`);
+    expect(keys).toContain("GET /api/items");
+    expect(keys).toContain("GET /health");
+    expect(keys).toContain("GET /orders/list");
+    expect(keys).toContain("HEAD /api/orders-head");
+    expect(keys).toContain("GET /fastify-items");
+    expect(keys).not.toContain("GET /items");
+    expect(keys).not.toContain("POST /items");
+  });
+
+  test("resolves Django include prefixes for Python probes", () => {
+    const root = makeTempDir("relink-django-include-probes-");
+    tempDirs.push(root);
+    writeFiles(root, {
+      "project/urls.py": `urlpatterns = [path("api/", include("app.urls"))]\n`,
+      "app/urls.py": `urlpatterns = [path("items/", views.items), path("item/<int:pk>/", views.item)]\n`,
+    });
+    const probes = derivePythonProbes(root, []);
+    const keys = probes.map((probe) => `${probe.method} ${probe.path}`);
+    expect(keys).toContain("GET /api/items/");
+    expect(keys).not.toContain("GET /api/item/<int:pk>/");
+  });
 });
 
