@@ -5,7 +5,7 @@
 | Check | Result |
 | --- | --- |
 | `bun run typecheck` | Pass |
-| `bun run test` | **95 pass, 6 skip, 0 fail**; 593 `expect()` calls across 12 files; ~71s (6 Docker fixture tests skipped when Docker daemon unavailable; with Docker images available, 101 tests run) |
+| `bun run test` | **111 pass, 6 skip, 0 fail**; 679 `expect()` calls across 12 files; ~75s (6 Docker fixture tests skipped when Docker daemon unavailable; with Docker images available, 117 tests run) |
 | `bun run build:npm` | Pass; bundled `dist/cli.js` (`0.58 MB`) |
 | `npm pack --dry-run` | Pass; 16 files, 155.6 kB tarball (includes Dockerfiles, build helper and demo fixture) |
 | `mvn -q -f maven-plugin/pom.xml package -DskipTests` | Pass |
@@ -28,7 +28,8 @@ The test files cover config/validation, state transitions, policy/classification
 | Docker isolation/cleanup fixture | Host secrets/files are unavailable inside the container; default network denies egress; timeouts remove containers; worktrees are cleaned up; logs are secret-redacted |
 | Semantic assertion / repeated-probe fixture | JSON-path assertions pass on baseline and fail on candidate while HTTP status remains `200`; `repeat: 3` records latency stats/samples and normalization removes dynamic fields |
 | Historical evidence fixture | Prior regression/probe/graph evidence is loaded, merged, used to prioritize risky probes, and produces recurrence recommendations |
-| Deterministic discovery / auto-config fixture | Node workspace, FastAPI and Spring Boot profiles generate valid configs with runtime/probes; external services and env blockers are reported honestly; generated Node config runs live probes and catches a candidate-only `500` regression |
+| Deterministic discovery / auto-config fixture | Node workspace, FastAPI (including `create_app` factories and `src/` layout), multi-module Spring Boot and unsupported-framework profiles are discovered; framework-specific startup/probes are derived; external services and env blockers are reported honestly; generated Node config runs live probes and catches a candidate-only `500` regression |
+| Framework probe derivation fixture | Mounted Express routers, Nest controller prefixes, Fastify route objects, Django `include()` prefixes and safe route filtering are derived without dynamic routes or unsafe methods |
 | Smoke preflight fixture | Candidate-only install/start/readiness and one health probe pass or fail; missing runtime/probes returns `BLOCKED`; worktree is cleaned up on all paths |
 | AI config planning / repair fixture | Mock OpenAI-compatible endpoint returns proposals; forbidden assertions/expectedStatus/normalization/secret refs are rejected and retried; accepted local smoke runs a live HTTP probe; CLI writes `relink.ai-audit.v1` without API keys; repaired smoke succeeds |
 
