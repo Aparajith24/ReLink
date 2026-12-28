@@ -104,11 +104,11 @@ Java/Spring; no repository-specific source edits):
 | Metric | Result |
 | --- | --- |
 | Repositories attempted | 21 |
-| `VERIFIED` | 10 |
+| `VERIFIED` | 8 |
 | `INCONCLUSIVE` | 8 |
-| `BLOCKED` by discovery preflight | 3 |
+| `BLOCKED` by discovery preflight | 5 |
 | `UNVERIFIED` / `TIMEOUT` | 0 |
-| Runtime-probe coverage achieved | 18 / 21 |
+| Runtime-probe coverage achieved | 16 / 21 |
 | Same-commit false `REGRESSION` signals | 0 |
 | `VERIFIED` without runtime probes | 0 |
 

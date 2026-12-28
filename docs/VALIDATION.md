@@ -37,11 +37,11 @@ The test files cover config/validation, state transitions, policy/classification
 
 | Public PR | Stack | Result | Runtime evidence |
 | --- | --- | --- | --- |
-| `nestjs/typescript-starter#397` — Vite lockfile upgrade | Node/TS | `VERIFIED` | `GET /` `200 / 200` with body comparison; ~20.6s |
-| `render-examples/render-workflows-examples-python#47` — FastAPI `0.165.0 → 0.165.2` | Python | `VERIFIED` | `GET /healthz` `200 / 200`; `GET /jobs/not-a-run` expected `404 / 404`; ~12.5s |
-| `aradovanJava/thermohub-cra-demo#11` — Spring Boot parent `4.1.2 → 4.2.0` | Java/Spring | `VERIFIED` | `GET /actuator/health` `200 / 200`; authenticated `GET /api/devices` `200 / 200` with equal body SHA-256; Maven module tests `3/3` passed on both refs; ~70s |
+| `nestjs/typescript-starter#397` — Vite lockfile upgrade | Node/TS | `VERIFIED` | `GET /` `200 / 200` with equal body SHA-256; ~38.5s |
+| `render-examples/render-workflows-examples-python#47` — FastAPI `0.165.0 → 0.165.2` (`web-service-api`) | Python | `VERIFIED` | `GET /healthz` `200 / 200`; `GET /jobs/not-a-run` expected `404 / 404`; ~115s (fresh dependency install) |
+| `aradovanJava/thermohub-cra-demo#11` — Spring Boot parent `4.1.2 → 4.2.0` (`thermohub-cra`) | Java/Spring | `INCONCLUSIVE` | `GET /actuator/health` `200 / 200`; authenticated `GET /api/devices` `200 / 200` with equal body SHA-256; Maven tests `39/39` passed on both refs; auto-derived unauthenticated `GET /api/devices/search` returned `401` on both refs (pre-existing probe failure); ~123.5s |
 
-A separate 16-PR Dependabot benchmark across Node, Python and Java produced **7 `VERIFIED`, 2 `REGRESSION`, 7 `INCONCLUSIVE` and 0 tool errors** after pipeline hardening; dependency changes were detected in **16/16** runs. That benchmark used library/broken-baseline repositories with no configured runtime service, so it produced **0 live runtime probes**; average runtime was 103.8s (median 68.5s, max 363s). The three application PRs above are the live-probe validation.
+A separate 16-PR Dependabot benchmark across Node, Python and Java produced **7 `VERIFIED`, 2 `REGRESSION`, 7 `INCONCLUSIVE` and 0 tool errors** after pipeline hardening; dependency changes were detected in **16/16** runs. That benchmark used library/broken-baseline repositories with no configured runtime service, so it produced **0 live runtime probes**; average runtime was 103.8s (median 68.5s, max 363s). The three application PRs above are the live-probe validation; the ThermoHub rerun is honestly `INCONCLUSIVE` because of a pre-existing failing derived probe.
 
 ## P1 real-world application benchmark
 
@@ -50,24 +50,24 @@ A P1 benchmark ran **21 additional public application repositories** with generi
 | Metric | Result |
 | --- | --- |
 | Repositories attempted | 21 |
-| Decision: `VERIFIED` | **10** |
+| Decision: `VERIFIED` | **8** |
 | Decision: `INCONCLUSIVE` | 8 |
-| Decision: `BLOCKED` by discovery preflight | 3 |
+| Decision: `BLOCKED` by discovery preflight | 5 |
 | Decision: `UNVERIFIED` / `TIMEOUT` | 0 |
-| Build coverage achieved | 16 / 21 |
-| Runtime-probe coverage achieved | 18 / 21 |
+| Build coverage achieved | 14 / 21 |
+| Runtime-probe coverage achieved | 16 / 21 |
 | Test coverage achieved | 11 / 21 |
-| Probe records (baseline + candidate, all outcomes) | 120 |
+| Probe records (baseline + candidate, all outcomes) | 114 |
 | Same-commit false `REGRESSION` signals | 0 |
 | `VERIFIED` without runtime probes | 0 |
 
-`VERIFIED` repositories: `express-example`, `express-typescript`, `flask-by-example`, `gs-rest-service`, `gs-serving-web-content`, `gs-spring-boot`, `gs-uploading-files`, `microblog`, `spring-petclinic`, `spring-petclinic-rest`.
+`VERIFIED` repositories: `express-example`, `express-typescript`, `gs-rest-service`, `gs-serving-web-content`, `gs-spring-boot`, `gs-uploading-files`, `spring-petclinic`, `spring-petclinic-rest`.
 
-The rerun improved from 1 to 10 `VERIFIED` repositories after generic changes including auto-provisioning PostgreSQL, MySQL/MariaDB and MongoDB for detected services (throwaway local credentials/implicit local databases inside the sandbox), automatic connection-string/env injection, hardcoded Node port detection, Python version/image selection (3.9 / 3.12 / 3.14), Flask/FastAPI route-prefix discovery and auth-route filtering, Java Spring `server.servlet.context-path` probe prefixing, skipping the `git-commit-id` Maven plugin in Docker worktrees, and exposing user-local Python console scripts on the sandbox `PATH`.
+The latest rerun after the Workstream C framework changes produced **8 `VERIFIED`**, up from the original 1/21 baseline. Compared with the previous P1 result, `flask-by-example` and `microblog` are now `BLOCKED` by the stricter migration detection introduced later (`MIGRATION_REQUIRED_NOT_CONFIGURED` for detected Flask-Migrate migrations without a safe command), rather than being reported as verified. The framework/profile additions retained the previous verifies, added explicit `UNSUPPORTED_FRAMEWORK` classification, and produced no same-commit false regressions.
 
 Remaining `INCONCLUSIVE` repositories are honest application/environment failures: `fastapi-crud-sync` (pre-existing `anyio`/Starlette incompatibility), `flask-realworld-example-app` (legacy Flask-SQLAlchemy incompatible with unpinned Flask), `full-stack-fastapi-postgresql` and `full-stack-fastapi-template` (need built frontend/template env), `node-express-realworld-example-app` (pre-existing test failures), `spring-boot-realworld-example-app` (old Gradle plugin incompatible with sandbox Gradle), `nestjs-realworld-example-app` (pre-existing Yarn lockfile mismatch and missing TypeScript build), and `node-express-mongoose` (ephemeral MongoDB and live probes work, but existing tests fail on both refs).
 
-`BLOCKED` repositories: `gs-accessing-data-jpa` and `gs-scheduling-tasks` (no safe HTTP probes), `template-nodejs` (no safe HTTP probes).
+`BLOCKED` repositories: `flask-by-example` and `microblog` (`MIGRATION_REQUIRED_NOT_CONFIGURED`), `gs-accessing-data-jpa` and `gs-scheduling-tasks` (no safe HTTP probes), `template-nodejs` (no safe HTTP probes).
 
 The benchmark emits structured reasons such as `TEST_FAILED`, `APPLICATION_FAILED_TO_START`, `PROBE_EXECUTION_FAILED`, `BUILD_FAILED`, `ROUTE_DISCOVERY_FAILED` and `DATABASE_UNAVAILABLE`, with developer-facing guidance instead of only opaque pass/fail categories.
 
