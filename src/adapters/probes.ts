@@ -216,11 +216,13 @@ function deriveDecoratorProbes(
   names: Set<string>,
   modulePrefix = ""
 ): void {
+  const controllerMatch = /@Controller\s*\(\s*(?:["']([^"']*)["'])?\s*\)/.exec(content);
+  const controllerPrefix = controllerMatch?.[1] ?? "";
   const nestedNode = /@(Get|Head)\s*\(\s*(?:["']([^"']*)["'])?\s*\)/g;
   let match: RegExpExecArray | null;
   while ((match = nestedNode.exec(content)) !== null) {
     const method = match[1].toUpperCase() as HttpMethod;
-    const routePath = match[2] && match[2].trim() ? (match[2].startsWith("/") ? match[2] : `/${match[2]}`) : "/";
+    const routePath = composeNestRoute(controllerPrefix, match[2] ?? "/");
     addCandidate(probes, seen, names, method, routePath, `derived:source:${relative}`, false);
   }
   const prefixMatch = /=\s*(?:Blueprint|APIRouter)\s*\([^)]*url_prefix\s*=\s*["']([^"']+)["']/.exec(content);
@@ -247,13 +249,14 @@ function deriveDecoratorProbes(
       addCandidate(probes, seen, names, method, routePath, `derived:source:${relative}`, false);
     }
   }
-  const djangoPath = /\b(?:path|re_path|url)\s*\(\s*r?["']([^"']+)["']\s*,/g;
+  const djangoPath = /\b(?:path|re_path|url)\s*\(\s*r?["']([^"']+)["']\s*,\s*(?!(?:[A-Za-z_][\w.]*\.)?include\s*\()/g;
   while ((match = djangoPath.exec(content)) !== null) {
     const raw = match[1];
     if (raw.includes("<") || raw.includes("^") || raw.includes("$") || raw.includes("(")) continue;
-    const routePath = raw.startsWith("/") ? raw : `/${raw}`;
+    const routePath = applyRoutePrefix(raw.startsWith("/") ? raw : `/${raw}`, decoratorPrefix);
     addCandidate(probes, seen, names, "GET", routePath, `derived:source:${relative}`, false);
   }
+  deriveFastifyRouteObjectProbes(content, relative, probes, seen, names);
 }
 
 const NODE_TEST_PATTERNS = [
@@ -269,14 +272,110 @@ const NODE_TEST_PATTERNS = [
   },
 ];
 
-const NODE_SOURCE_PATTERNS = [
-  {
-    regex: /\b(?:app|router|server|fastify|api)\s*\.\s*(get|post|put|patch|delete|head)\s*\(\s*["'`](\/[^"'`\s]*)/g,
-    methodIndex: 1,
-    pathIndex: 2,
-  },
-];
+function normalizeRoutePrefix(value: string): string {
+  const trimmed = value.trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed === "/") return "";
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
 
+function moduleKey(relative: string): string {
+  return relative
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\.(?:[cm]?[jt]sx?)$/i, "")
+    .replace(/\/index$/i, "");
+}
+
+function resolveRelativeModule(fromRelative: string, specifier: string): string | null {
+  if (!specifier.startsWith(".")) return null;
+  return moduleKey(path.posix.normalize(path.posix.join(path.posix.dirname(fromRelative), specifier)));
+}
+
+function collectNodeRoutePrefixes(
+  projectDir: string,
+  files: string[]
+): {
+  modulePrefixes: Map<string, string>;
+  fileVariablePrefixes: Map<string, Map<string, string>>;
+} {
+  const modulePrefixes = new Map<string, string>();
+  const fileVariablePrefixes = new Map<string, Map<string, string>>();
+  for (const file of files) {
+    const relative = path.relative(projectDir, file).replace(/\\/g, "/");
+    const content = fs.readFileSync(file, "utf8");
+    const imports = new Map<string, string>();
+    const importDefault = /\bimport\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["']/g;
+    const importNamed = /\bimport\s*\{([^}]*)\}\s*from\s+["']([^"']+)["']/g;
+    const requireBinding = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']([^"']+)["']\s*\)/g;
+    let match: RegExpExecArray | null;
+    while ((match = importDefault.exec(content)) !== null) {
+      const resolved = resolveRelativeModule(relative, match[2]);
+      if (resolved) imports.set(match[1], resolved);
+    }
+    while ((match = importNamed.exec(content)) !== null) {
+      const resolved = resolveRelativeModule(relative, match[2]);
+      if (!resolved) continue;
+      for (const entry of match[1].split(",")) {
+        const alias = entry.trim().split(/\s+as\s+/);
+        if (alias[0]) imports.set((alias[1] ?? alias[0]).trim(), resolved);
+      }
+    }
+    while ((match = requireBinding.exec(content)) !== null) {
+      const resolved = resolveRelativeModule(relative, match[2]);
+      if (resolved) imports.set(match[1], resolved);
+    }
+    const filePrefixes = new Map<string, string>();
+    const useRegex = /\b(?:app|router|server|fastify|api)\s*\.\s*use\s*\(\s*["'`](\/[^"'`]*)["'`]\s*,\s*([A-Za-z_$][\w$]*)/g;
+    while ((match = useRegex.exec(content)) !== null) {
+      const prefix = normalizeRoutePrefix(match[1]);
+      if (!prefix) continue;
+      const variable = match[2];
+      const imported = imports.get(variable);
+      if (imported) modulePrefixes.set(imported, prefix);
+      else filePrefixes.set(variable, prefix);
+    }
+    const requireUseRegex = /\b(?:app|router|server|fastify|api)\s*\.\s*use\s*\(\s*["'`](\/[^"'`]*)["'`]\s*,\s*require\(\s*["']([^"']+)["']\s*\)\s*\)/g;
+    while ((match = requireUseRegex.exec(content)) !== null) {
+      const prefix = normalizeRoutePrefix(match[1]);
+      const resolved = resolveRelativeModule(relative, match[2]);
+      if (prefix && resolved) modulePrefixes.set(resolved, prefix);
+    }
+    if (filePrefixes.size > 0) fileVariablePrefixes.set(relative, filePrefixes);
+  }
+  return { modulePrefixes, fileVariablePrefixes };
+}
+
+function composeNestRoute(controllerPrefix: string, rawPath: string): string {
+  const raw = rawPath.trim();
+  const prefix = controllerPrefix.replace(/^\/+|\/+$/g, "");
+  if (!prefix) return raw.startsWith("/") ? raw : `/${raw}`;
+  if (raw === "" || raw === "/") return `/${prefix}`;
+  if (raw.startsWith("/")) return raw;
+  return `/${prefix}/${raw}`;
+}
+
+function deriveFastifyRouteObjectProbes(
+  content: string,
+  relative: string,
+  probes: ProbeSpec[],
+  seen: Set<string>,
+  names: Set<string>
+): void {
+  const routeRegex = /\b[A-Za-z_$][\w$]*\.route\s*\(\s*\{([\s\S]{0,1000}?)\}\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = routeRegex.exec(content)) !== null) {
+    const body = match[1];
+    const methodMatch = /method\s*:\s*(?:"([^"]+)"|'([^']+)'|\[([^\]]+)\])/.exec(body);
+    const urlMatch = /(?:url|path)\s*:\s*["'](\/[^"']*)["']/.exec(body);
+    if (!methodMatch || !urlMatch) continue;
+    const rawMethods = methodMatch[1] ?? methodMatch[2] ?? methodMatch[3] ?? "";
+    for (const raw of rawMethods.split(",")) {
+      const method = raw.replace(/["'\s]/g, "").toUpperCase() as HttpMethod;
+      if (method !== "GET" && method !== "HEAD") continue;
+      addCandidate(probes, seen, names, method, urlMatch[1], `derived:source:${relative}`, false);
+    }
+  }
+}
 const PYTHON_TEST_PATTERNS = [
   {
     regex: /(?:client|self\.client|requests|httpx)\s*\.\s*(get|post|put|patch|delete|head)\s*\(\s*["'](\/[^"'\s]*)/g,
@@ -323,7 +422,9 @@ export function deriveNodeProbes(projectDir: string, configured: ProbeSpec[]): P
     names.add(probe.name);
   }
   addOpenApiProbes(projectDir, probes, seen, names);
-  for (const file of walkFiles(projectDir, [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"])) {
+  const nodeFiles = walkFiles(projectDir, [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]);
+  const routePrefixes = collectNodeRoutePrefixes(projectDir, nodeFiles);
+  for (const file of nodeFiles) {
     const relative = path.relative(projectDir, file).replace(/\\/g, "/");
     const content = fs.readFileSync(file, "utf8");
     const testFile = isNodeTestFile(relative);
@@ -340,20 +441,23 @@ export function deriveNodeProbes(projectDir: string, configured: ProbeSpec[]): P
         addCandidate(probes, seen, names, "HEAD", routePath || "/", `derived:source:${relative}`, false);
       }
     }
-    const patterns = testFile ? NODE_TEST_PATTERNS : NODE_SOURCE_PATTERNS;
-    for (const hit of extractPathPatterns(content, patterns)) {
-      // Test-derived requests are real project-authored inputs; only derive safe GET/HEAD.
-      if (!testFile && hit.method !== "GET" && hit.method !== "HEAD") continue;
-      if (testFile && hit.method !== "GET" && hit.method !== "HEAD") continue;
-      addCandidate(
-        probes,
-        seen,
-        names,
-        hit.method,
-        hit.path,
-        `derived:${testFile ? "test" : "source"}:${relative}`,
-        false
-      );
+    if (testFile) {
+      for (const hit of extractPathPatterns(content, NODE_TEST_PATTERNS)) {
+        if (hit.method !== "GET" && hit.method !== "HEAD") continue;
+        addCandidate(probes, seen, names, hit.method, hit.path, `derived:test:${relative}`, false);
+      }
+      continue;
+    }
+    const filePrefixes = routePrefixes.fileVariablePrefixes.get(relative) ?? new Map<string, string>();
+    const modulePrefix = routePrefixes.modulePrefixes.get(moduleKey(relative)) ?? "";
+    const routeCall = /\b([A-Za-z_$][\w$]*)\s*\.\s*(get|head)\s*\(\s*["'`](\/[^"'`\s]*)/g;
+    let routeMatch: RegExpExecArray | null;
+    while ((routeMatch = routeCall.exec(content)) !== null) {
+      const variable = routeMatch[1];
+      const method = routeMatch[2].toUpperCase() as HttpMethod;
+      const prefix = filePrefixes.get(variable) ?? (variable === "app" ? "" : modulePrefix);
+      const routePath = prefix ? applyRoutePrefix(routeMatch[3], prefix) : routeMatch[3];
+      addCandidate(probes, seen, names, method, routePath, `derived:source:${relative}`, false);
     }
   }
   return probes;
@@ -367,6 +471,20 @@ function pythonModulePath(projectDir: string, file: string): string {
     .filter(Boolean);
   if (parts[parts.length - 1] === "__init__") parts.pop();
   return parts.join(".");
+}
+
+function collectDjangoIncludePrefixes(files: string[]): Map<string, string> {
+  const prefixByModule = new Map<string, string>();
+  for (const file of files) {
+    if (!file.endsWith(".py")) continue;
+    const content = fs.readFileSync(file, "utf8");
+    const includeRegex = /\b(?:path|re_path|url)\s*\(\s*r?["']([^"']+)["']\s*,\s*include\s*\(\s*["']([^"']+)["']/g;
+    let match: RegExpExecArray | null;
+    while ((match = includeRegex.exec(content)) !== null) {
+      prefixByModule.set(match[2], normalizeRoutePrefix(match[1]));
+    }
+  }
+  return prefixByModule;
 }
 
 function collectPythonRoutePrefixes(
@@ -428,6 +546,7 @@ export function derivePythonProbes(projectDir: string, configured: ProbeSpec[]):
   addOpenApiProbes(projectDir, probes, seen, names);
   const files = walkFiles(projectDir, [".py"]);
   const prefixByModule = collectPythonRoutePrefixes(files);
+  for (const [module, prefix] of collectDjangoIncludePrefixes(files)) prefixByModule.set(module, prefix);
   for (const file of files) {
     const relative = path.relative(projectDir, file).replace(/\\/g, "/");
     const content = fs.readFileSync(file, "utf8");
