@@ -1,6 +1,17 @@
 import type { ExecutionEnvironment } from "./executor.js";
 
 export type EcosystemId = "java-spring" | "node" | "python";
+
+export type FrameworkSupport = "runtime" | "probes-only" | "unsupported" | "unknown";
+
+export interface FrameworkProfile {
+  ecosystem: EcosystemId;
+  frameworks: string[];
+  primary: string | null;
+  support: FrameworkSupport;
+  evidence: string[];
+  reason?: string;
+}
 export type ExecutorMode = "local" | "docker";
 export type DockerNetworkMode = "none" | "registry";
 export type ConfiguredEcosystem = "auto" | EcosystemId;
@@ -729,6 +740,7 @@ export interface VerificationPlan {
   repo: string;
   project: string;
   ecosystem: EcosystemId;
+  frameworkProfile?: FrameworkProfile;
   baseRef: string;
   candidateRef: string;
   projects: Array<{ path: string; manifest?: string; ecosystem?: EcosystemId; name?: string | null }>;

@@ -307,6 +307,9 @@ export function classifyBlockerMessage(
     ...(rawCode ? { rawCode } : {}),
   } as Partial<FailureReason>;
 
+  if (rawCode === "UNSUPPORTED_FRAMEWORK") {
+    return unsupportedFrameworkReason(message.trim(), extra);
+  }
   if (rawCode === "ENV_CONFIGURATION_REQUIRED") {
     const key = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(body)?.[1] ?? "environment variable";
     return missingEnvReason(key, message.trim(), { ...extra, check: "plan" });
