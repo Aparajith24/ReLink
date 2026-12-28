@@ -23,6 +23,7 @@ import {
 import { deriveNodeProbes, derivePythonProbes } from "../adapters/probes.js";
 import { analyzeJavaSources } from "../java-source-analyzer.js";
 import { classifyBlockerMessages } from "./failure-reasons.js";
+import { detectFrameworkProfile } from "./framework-profiles.js";
 
 function nodeProjectFiles(projectDir: string): string[] {
   return collectNodePackageManifests(projectDir).map((entry) => entry.relativePath).sort();
@@ -226,6 +227,10 @@ export function buildVerificationPlan(config: NormalizedConfig): VerificationPla
   }
 
   const commands = resolvedCommands(config, projectDir);
+  const frameworkProfile = detectFrameworkProfile({
+    ecosystem: config.ecosystem,
+    projectDir,
+  });
   const runtime = config.runtime;
   const readiness = resolveReadiness(config);
   const runtimeDependencies: RuntimeDependencyConfig[] = runtime.dependencies ?? [];
@@ -304,6 +309,7 @@ export function buildVerificationPlan(config: NormalizedConfig): VerificationPla
     repo: config.repo,
     project: config.project,
     ecosystem: config.ecosystem,
+    frameworkProfile,
     baseRef: config.base,
     candidateRef: config.candidate,
     projects,

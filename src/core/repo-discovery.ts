@@ -6,6 +6,7 @@ import type {
   EcosystemId,
   ExecutorMode,
   FailureReason,
+  FrameworkProfile,
   ProbeSpec,
   ReadinessConfig,
   RuntimeDataConfig,
@@ -17,6 +18,7 @@ import { AUTO_PROVISIONED_SERVICES, provisionAutoServices } from "./database-pro
 import { detectDataLifecycle } from "./data-lifecycle.js";
 import { discoverExternalRequirements, type ExternalRequirement } from "./external-dependencies.js";
 import { classifyBlockerMessages } from "./failure-reasons.js";
+import { detectFrameworkProfile, unsupportedFrameworkBlocker } from "./framework-profiles.js";
 
 export class DiscoveryError extends Error {
   constructor(message: string) {
@@ -41,6 +43,7 @@ export interface DiscoveredProject {
   ecosystem: EcosystemId;
   manifest: string;
   name?: string;
+  frameworkProfile?: FrameworkProfile;
   score: number;
   scoreReasons: string[];
   packageManager?: string;
@@ -83,6 +86,7 @@ export interface RepositoryProfile {
   schemaVersion: "relink.repo-profile.v1";
   repo: string;
   selectedProject?: string;
+  frameworkProfile?: FrameworkProfile;
   projects: DiscoveredProject[];
   workspaceRoots: string[];
   envKeys: string[];
@@ -615,9 +619,18 @@ function buildNodeCandidate(
   if (manifest.workspaces && !hasStartScript && !manifest.main) addScore(-2, "workspace root without app entry");
   if (score < -2) return null;
 
+  const frameworkProfile = detectFrameworkProfile({
+    ecosystem: "node",
+    projectDir,
+    manifestText: JSON.stringify(manifest),
+    dependencies: deps,
+  });
+  const unsupportedBlocker = unsupportedFrameworkBlocker(frameworkProfile);
   const evidence: string[] = [`package.json:${manifestFile}`, `packageManager:${manager}`];
+  if (frameworkProfile.primary) evidence.push(`framework:${frameworkProfile.primary}`);
   const warnings: string[] = [];
   const blockers: string[] = [];
+  if (unsupportedBlocker) blockers.push(unsupportedBlocker);
   const commands: DiscoveredProject["commands"] = {};
   if (hasBuildScript) commands.build = scriptCommand(manager, "build");
   let testCommand: string[] | undefined;
@@ -678,11 +691,11 @@ function buildNodeCandidate(
     runtimeCommand = manager === "npm" ? ["npx", "--no-install", "next", "start"] : manager === "pnpm" ? ["pnpm", "exec", "next", "start"] : manager === "yarn" ? ["yarn", "next", "start"] : ["bun", "x", "next", "start"];
     runtimeSource = "dependency:next";
   }
-  if (!runtimeCommand) {
+  if (!runtimeCommand && !unsupportedBlocker) {
     blockers.push("NO_RUNTIME_COMMAND: no start script, main entry or common Node server entry was found");
   }
   const probes = selectProbes(deriveNodeProbes(projectDir, []));
-  if (probes.length === 0) {
+  if (probes.length === 0 && !unsupportedBlocker) {
     blockers.push("NO_PROBES: no safe GET/HEAD probes were derived from source, tests or OpenAPI files");
   }
   if (!hasTests) warnings.push("NO_TESTS_FOUND: no test script or runnable test setup was discovered");
@@ -739,6 +752,7 @@ function buildNodeCandidate(
     ecosystem: "node",
     manifest: manifestFile,
     ...(typeof manifest.name === "string" ? { name: manifest.name } : {}),
+    frameworkProfile,
     score,
     scoreReasons,
     packageManager: manager,
@@ -797,9 +811,10 @@ function hasPythonTests(files: string[], projectPath: string): string[] {
   });
 }
 
-function pythonModuleName(relative: string): string {
+function pythonModuleName(relative: string, stripSrc = false): string {
   const withoutExt = relative.replace(/\.py$/i, "");
-  const parts = withoutExt.split("/").filter(Boolean);
+  let parts = withoutExt.split("/").filter(Boolean);
+  if (stripSrc && parts[0] === "src" && parts.length > 1) parts = parts.slice(1);
   if (parts[parts.length - 1] === "__init__") parts.pop();
   return parts.join(".");
 }
@@ -831,10 +846,16 @@ function findPythonRuntime(
   repo: string,
   projectPath: string,
   files: string[],
-  manifestText = ""
+  manifestText = "",
+  sourceText = ""
 ): { command?: string[]; source?: string; port?: number; health?: string; env?: Record<string, string> } {
   const legacyFlask = /\bflask\s*(?:==\s*(?:1\.|2\.[01])|<=\s*2\.[01]|<\s*2\.2)/i.test(manifestText);
   const projectDir = path.resolve(repo, projectPath);
+  const stripSrc =
+    fs.existsSync(path.join(projectDir, "src")) &&
+    !fs.existsSync(path.join(projectDir, "src", "__init__.py"));
+  const sourceUsesFastApi = /\b(?:from\s+fastapi\s+import|import\s+fastapi|FastAPI\s*\()/.test(sourceText);
+  const sourceUsesFlask = /\b(?:from\s+flask\s+import|import\s+flask|Flask\s*\()/.test(sourceText);
   const managePy = path.join(projectDir, "manage.py");
   if (fs.existsSync(managePy) && isDjangoManageFile(managePy)) {
     return {
@@ -854,56 +875,57 @@ function findPythonRuntime(
   const sorted = [...pyFiles].sort((a, b) => depth(a) - depth(b) || preferred(a) - preferred(b) || a.localeCompare(b));
   for (const file of sorted) {
     const text = readText(path.join(repo, file), 256 * 1024) ?? "";
+    const moduleName = pythonModuleName(pathInProject(projectPath, file), stripSrc);
+    const fileUsesFastApi = /\b(?:from\s+fastapi\s+import|import\s+fastapi|FastAPI\s*\()/.test(text);
     const fastApi = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*FastAPI\s*\(/m.exec(text);
-    if (fastApi && /\b(?:from\s+fastapi\s+import|import\s+fastapi)/.test(text)) {
-      const moduleName = pythonModuleName(pathInProject(projectPath, file));
-      if (moduleName) {
-        return {
-          command: ["uvicorn", `${moduleName}:${fastApi[1]}`, "--host", "0.0.0.0", "--port", "8000"],
-          source: `entry:${file}`,
-          port: 8000,
-        };
-      }
+    if (fastApi && fileUsesFastApi && moduleName) {
+      return {
+        command: ["uvicorn", `${moduleName}:${fastApi[1]}`, "--host", "0.0.0.0", "--port", "8000"],
+        source: `entry:${file}`,
+        port: 8000,
+      };
     }
     const flask = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*Flask\s*\(/m.exec(text);
-    if (flask && /\b(?:from\s+flask(?:\.|\s)|import\s+flask)/.test(text)) {
-      const moduleName = pythonModuleName(pathInProject(projectPath, file));
-      if (moduleName) {
-        const debug = /get_debug_flag\s*\(/.test(text);
-        const appSpec = `${moduleName}:${flask[1]}`;
-        const env = {
-          ...(debug ? { FLASK_DEBUG: "1" } : {}),
-          ...(legacyFlask ? { FLASK_APP: appSpec } : {}),
-        };
-        return {
-          command: legacyFlask
-            ? ["python3", "-m", "flask", "run", "--host", "0.0.0.0", "--port", "8000"]
-            : ["python3", "-m", "flask", "--app", appSpec, "run", "--host", "0.0.0.0", "--port", "8000"],
-          source: `entry:${file}`,
-          port: 8000,
-          ...(Object.keys(env).length > 0 ? { env } : {}),
-        };
-      }
+    if (flask && /\b(?:from\s+flask(?:\.|\s)|import\s+flask)/.test(text) && moduleName) {
+      const debug = /get_debug_flag\s*\(/.test(text);
+      const appSpec = `${moduleName}:${flask[1]}`;
+      const env = {
+        ...(debug ? { FLASK_DEBUG: "1" } : {}),
+        ...(legacyFlask ? { FLASK_APP: appSpec } : {}),
+      };
+      return {
+        command: legacyFlask
+          ? ["python3", "-m", "flask", "run", "--host", "0.0.0.0", "--port", "8000"]
+          : ["python3", "-m", "flask", "--app", appSpec, "run", "--host", "0.0.0.0", "--port", "8000"],
+        source: `entry:${file}`,
+        port: 8000,
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+      };
     }
     const factory = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*create_app\s*\(/m.exec(text);
-    if (factory) {
-      const moduleName = pythonModuleName(pathInProject(projectPath, file));
-      if (moduleName) {
-        const debug = /get_debug_flag\s*\(/.test(text);
-        const appSpec = `${moduleName}:${factory[1]}`;
-        const env = {
-          ...(debug ? { FLASK_DEBUG: "1" } : {}),
-          ...(legacyFlask ? { FLASK_APP: appSpec } : {}),
-        };
+    if (factory && moduleName) {
+      const fastApiFactory = fileUsesFastApi || (sourceUsesFastApi && !sourceUsesFlask);
+      const appSpec = `${moduleName}:${factory[1]}`;
+      if (fastApiFactory) {
         return {
-          command: legacyFlask
-            ? ["python3", "-m", "flask", "run", "--host", "0.0.0.0", "--port", "8000"]
-            : ["python3", "-m", "flask", "--app", appSpec, "run", "--host", "0.0.0.0", "--port", "8000"],
+          command: ["uvicorn", appSpec, "--host", "0.0.0.0", "--port", "8000"],
           source: `entry:${file}`,
           port: 8000,
-          ...(Object.keys(env).length > 0 ? { env } : {}),
         };
       }
+      const debug = /get_debug_flag\s*\(/.test(text);
+      const env = {
+        ...(debug ? { FLASK_DEBUG: "1" } : {}),
+        ...(legacyFlask ? { FLASK_APP: appSpec } : {}),
+      };
+      return {
+        command: legacyFlask
+          ? ["python3", "-m", "flask", "run", "--host", "0.0.0.0", "--port", "8000"]
+          : ["python3", "-m", "flask", "--app", appSpec, "run", "--host", "0.0.0.0", "--port", "8000"],
+        source: `entry:${file}`,
+        port: 8000,
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+      };
     }
   }
   for (const entry of ["app.py", "main.py", "server.py"]) {
@@ -958,7 +980,14 @@ function buildPythonCandidate(
   if (/\b(?:from\s+flask\s+import|import\s+flask|Flask\s*\()/i.test(`${manifestText}\n${sourceText}`)) frameworks.push("flask");
   if (hasManage || /\b(?:django|DJANGO_SETTINGS_MODULE)\b/i.test(`${manifestText}\n${sourceText}`)) frameworks.push("django");
   const testFiles = hasPythonTests(files, projectPath);
-  const runtimeInfo = findPythonRuntime(repo, projectPath, files, manifestText);
+  const runtimeInfo = findPythonRuntime(repo, projectPath, files, manifestText, sourceText);
+  const frameworkProfile = detectFrameworkProfile({
+    ecosystem: "python",
+    projectDir,
+    manifestText,
+    sourceText,
+  });
+  const unsupportedBlocker = unsupportedFrameworkBlocker(frameworkProfile);
   const scoreReasons: string[] = [];
   let score = 0;
   const addScore = (value: number, reason: string) => {
@@ -978,8 +1007,10 @@ function buildPythonCandidate(
   if (/(?:^|[-_/])(?:api|server|backend|app)(?:$|[-_/])/i.test(projectPath)) addScore(1, "application-like path");
   if (score < -2) return null;
   const evidence: string[] = [`manifest:${manifest}`];
+  if (frameworkProfile.primary) evidence.push(`framework:${frameworkProfile.primary}`);
   const warnings: string[] = [];
   const blockers: string[] = [];
+  if (unsupportedBlocker) blockers.push(unsupportedBlocker);
   const commands: DiscoveredProject["commands"] = {};
   if (hasRequirements) {
     commands.install = ["python3", "-m", "pip", "install", "-r", "requirements.txt"];
@@ -996,11 +1027,11 @@ function buildPythonCandidate(
   } else {
     warnings.push("NO_TESTS_FOUND: no Python test files were discovered");
   }
-  if (!runtimeInfo.command) {
+  if (!runtimeInfo.command && !unsupportedBlocker) {
     blockers.push("NO_RUNTIME_COMMAND: no recognized FastAPI/Flask/Django/app.py entry point was found");
   }
   const probes = selectProbes(derivePythonProbes(projectDir, []));
-  if (probes.length === 0) {
+  if (probes.length === 0 && !unsupportedBlocker) {
     blockers.push("NO_PROBES: no safe GET/HEAD probes were derived from source, tests or OpenAPI files");
   }
   const readiness = readinessFor(probes, runtimeInfo.command);
@@ -1054,6 +1085,7 @@ function buildPythonCandidate(
     path: projectPath,
     ecosystem: "python",
     manifest,
+    frameworkProfile,
     score,
     scoreReasons,
     commands,
@@ -1085,12 +1117,43 @@ function buildPythonCandidate(
   };
 }
 
+function projectTextForExtensions(
+  repo: string,
+  files: string[],
+  projectPath: string,
+  extensions: Set<string>
+): string {
+  const chunks: string[] = [];
+  for (const file of files) {
+    if (!relativeInProject(projectPath, file)) continue;
+    if (!extensions.has(path.posix.extname(file).toLowerCase())) continue;
+    const text = readText(path.join(repo, file), 256 * 1024);
+    if (text) chunks.push(text);
+  }
+  return chunks.join("\n");
+}
+
 function javaHasTests(files: string[], projectPath: string): boolean {
   return files.some((file) => {
     if (!relativeInProject(projectPath, file)) return false;
     const relative = pathInProject(projectPath, file);
     return /(^|\/)(?:src\/test|test|tests)\//.test(relative) && /\.(?:java|kt)$/.test(relative);
   });
+}
+
+function javaServerPort(projectDir: string): number | undefined {
+  const resources = ["application.properties", "application.yml", "application.yaml"]
+    .map((name) => path.join(projectDir, "src/main/resources", name))
+    .filter((file) => fs.existsSync(file));
+  for (const file of resources) {
+    const text = readText(file, 256 * 1024) ?? "";
+    const propertiesPort = /^\s*server\.port\s*=\s*(\d+)/m.exec(text);
+    if (propertiesPort) return Number(propertiesPort[1]);
+    const serverBlock = /(?:^|\n)server:\s*\n((?:[ \t]+.*(?:\n|$))+)/.exec(text);
+    const yamlPort = serverBlock ? /^\s+port:\s*(\d+)/m.exec(serverBlock[1]) : null;
+    if (yamlPort) return Number(yamlPort[1]);
+  }
+  return undefined;
 }
 
 function javaContextPath(projectDir: string): string {
@@ -1152,7 +1215,24 @@ function buildJavaCandidate(
     .filter((file) => fs.existsSync(path.join(projectDir, file)))
     .map((file) => readText(path.join(projectDir, file), 512 * 1024) ?? "")
     .join("\n");
-  const isSpringBoot = /spring-boot|org\.springframework\.boot/i.test(manifestText);
+  const sourceText = projectTextForExtensions(repo, files, projectPath, new Set([".java", ".kt"]));
+  const directSourceText = files
+    .filter((file) => {
+      if (!relativeInProject(projectPath, file)) return false;
+      const relative = pathInProject(projectPath, file);
+      return relative.startsWith("src/main/") && /\.(?:java|kt)$/.test(relative);
+    })
+    .map((file) => readText(path.join(repo, file), 256 * 1024) ?? "")
+    .join("\n");
+  const frameworkProfile = detectFrameworkProfile({
+    ecosystem: "java-spring",
+    projectDir,
+    manifestText,
+    sourceText,
+  });
+  const isSpringBoot =
+    /spring-boot|org\.springframework\.boot/i.test(manifestText) ||
+    /@SpringBootApplication\b/.test(directSourceText);
   const hasActuator = /spring-boot-starter-actuator|actuator/i.test(manifestText);
   const contextPath = javaContextPath(projectDir);
   const hasTests = javaHasTests(files, projectPath);
@@ -1179,23 +1259,31 @@ function buildJavaCandidate(
   if (hasActuator) addScore(1, "Actuator health");
   if (hasTests || testFiles.length > 0) addScore(1, "Java tests present");
   if (projectPath === ".") addScore(2, "repository root");
-  if (buildSystem === "maven" && /<modules>/i.test(manifestText)) addScore(4, "Maven multi-module root");
+  if (buildSystem === "maven" && /<modules>/i.test(manifestText)) {
+    const hasDirectSource = files.some((file) => {
+      if (!relativeInProject(projectPath, file)) return false;
+      const relative = pathInProject(projectPath, file);
+      return relative.startsWith("src/main/java/") && /\.(?:java|kt)$/.test(relative);
+    });
+    addScore(hasDirectSource ? 4 : -4, hasDirectSource ? "Maven multi-module root" : "Maven aggregator without application source");
+  }
   if (/examples?|samples?|demos?|fixtures?|docs?|benchmarks?/i.test(projectPath)) addScore(-4, "example/doc path");
   const warnings: string[] = [];
   const blockers: string[] = [];
   const commands: DiscoveredProject["commands"] = {};
+  const detectedJavaPort = javaServerPort(projectDir) ?? 8080;
   let runtimeCommand: string[] | undefined;
   let runtimePort: number | undefined;
   let runtimeSource: string | undefined;
   if (isSpringBoot) {
     if (buildSystem === "maven") {
-      runtimeCommand = ["mvn", "-q", "spring-boot:run", "-Dspring-boot.run.arguments=--server.port=8080"];
+      runtimeCommand = ["mvn", "-q", "spring-boot:run", `-Dspring-boot.run.arguments=--server.port=${detectedJavaPort}`];
       runtimeSource = "build:mvn-spring-boot-plugin";
     } else {
-      runtimeCommand = ["gradle", "bootRun", "--args=--server.port=8080"];
+      runtimeCommand = ["gradle", "bootRun", `--args=--server.port=${detectedJavaPort}`];
       runtimeSource = "build:gradle-spring-boot-plugin";
     }
-    runtimePort = 8080;
+    runtimePort = detectedJavaPort;
   } else {
     blockers.push("NO_RUNTIME_COMMAND: Java project is not detected as Spring Boot; configure runtime.command");
   }
@@ -1239,6 +1327,7 @@ function buildJavaCandidate(
     buildSystem,
   });
   const javaEvidence = [`manifest:${manifestFile}`, `buildSystem:${buildSystem}`, ...dataLifecycle.evidence];
+  if (frameworkProfile.primary) javaEvidence.push(`framework:${frameworkProfile.primary}`);
   warnings.push(...dataLifecycle.warnings);
   blockers.push(...dataLifecycle.blockers);
   const externalRequirements = discoverExternalRequirements({
@@ -1253,6 +1342,7 @@ function buildJavaCandidate(
     path: projectPath,
     ecosystem: "java-spring",
     manifest: manifestFile,
+    frameworkProfile,
     score,
     scoreReasons,
     commands,
@@ -1377,6 +1467,7 @@ export function discoverRepository(options: DiscoveryOptions): RepositoryProfile
     schemaVersion: "relink.repo-profile.v1",
     repo,
     selectedProject: selected.path,
+    ...(selected.frameworkProfile ? { frameworkProfile: selected.frameworkProfile } : {}),
     projects: candidates,
     workspaceRoots: Array.from(workspaceRoots).sort(),
     envKeys: globalEnvKeys,
