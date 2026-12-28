@@ -1,6 +1,6 @@
 {
   "name": "relink-cli",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "ReLink — independent baseline/candidate verification for dependency upgrades in JavaScript/TypeScript, Python and Java/Spring",
   "license": "Apache-2.0",
   "type": "module",

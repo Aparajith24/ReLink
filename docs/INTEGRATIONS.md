@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
-      - uses: Aparajith24/ReLink/action@v0.1.1
+      - uses: Aparajith24/ReLink/action@v0.1.2
         with:
           config: relink.config.json   # optional; supplies project, commands, runtime, probes
           project: .
@@ -34,7 +34,7 @@ Requirements:
 - `pull-requests: write` for PR comments (comments are skipped for fork PRs where the token is read-only).
 - The Action installs Bun (default `1.4.4`), Java 21, Node 22 and Python 3.
 - With default `executor: docker`, the Action builds the sandbox images before verification; use `network: registry` (explicit opt-in) when package downloads are needed, or `executor: local` for trusted runner-only execution.
-- Action examples are pinned to git tag `v0.1.1`.
+- Action examples are pinned to git tag `v0.1.2`.
 
 ## Maven plugin
 
