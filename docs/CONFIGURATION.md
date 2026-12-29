@@ -156,7 +156,8 @@ Status values: `PASS` (built, started, ready, probe passed), `FAIL` (install/bui
   "verification": {
     "requireBuild": true,
     "requireTests": true,
-    "requireRuntimeProbes": true
+    "requireRuntimeProbes": true,
+    "noiseBaseline": false
   },
   "outputs": {
     "report": "relink-report.md",
@@ -231,6 +232,7 @@ bun run src/cli.ts \
 | Flag | Purpose |
 | --- | --- |
 | `--config <path>` | Explicit JSON config (schema version 1) |
+| `--config-ref <ref>` | Read `--config` from a git ref instead of the working tree; use `origin/main` or the PR base in CI |
 | `--repo`, `--project` | Repository root and project path inside the repo |
 | `--ecosystem` | `auto`, `java-spring`, `node` or `python` |
 | `--base`, `--candidate`, `--remediated` | Git refs to compare |
@@ -250,6 +252,7 @@ bun run src/cli.ts \
 | `--ai-log <path>` | Write `relink.ai-audit.v1` planning audit JSON |
 | `--fail-on-regression` | Exit 1 when candidate-only regressions are found |
 | `--fail-on-unverified` | Exit 1 unless policy decision is `VERIFIED` |
+| `--noise-baseline` | Run baseline twice and classify pre-existing test/probe flakiness as `INCONCLUSIVE` |
 | `--demo` | Explicit demo: ephemeral Java SnakeYAML fixture |
 | `--help`, `-h` | Usage |
 
@@ -315,9 +318,10 @@ Point `outputs.evidence` at that directory (or copy evidence files there) to acc
     }
   }
   ```
-  `reset` defaults to `"per-ref"` and shared state is rejected. Migrations run before seeds, then legacy `runtime.preStart`, after configured dependencies are ready and before the app starts. Baseline and candidate each get a fresh database instance/data directory; local dependency data directories are removed during cleanup, and Docker containers are disposable per ref.
+  `reset` defaults to `"per-ref"`. In `"per-ref"` mode baseline and candidate each get a fresh database instance/data directory. In `"shared"` mode one database directory is created for the whole run: baseline runs migrations and seeds, and the candidate reuses the same seeded database (running candidate migrations but not re-running the baseline seed). Shared data is removed after the run on success and failure. Migrations run before seeds, then legacy `runtime.preStart`, after configured dependencies are ready and before the app starts.
 - `runtime.preStart` remains a backward-compatible escape hatch for additional argv commands after dependencies are ready and before the app starts.
 - Discovery detects common migration/seed setups (Prisma, Sequelize, TypeORM, Knex, Drizzle, Django/Alembic, Flyway/Liquibase) and emits `runtime.data` only for deterministic, safe commands. Detected-but-unconfigured migration or seed requirements become `MIGRATION_REQUIRED_NOT_CONFIGURED` / `SEED_REQUIRED_NOT_CONFIGURED` blockers; Spring Boot auto-migration is reported as an explicit warning rather than a duplicate command.
+- `verification.noiseBaseline: true` (or `--noise-baseline`) runs the baseline ref twice before comparing the candidate. If tests or probes differ between two identical baseline runs, those checks are marked `TEST_INSTABILITY` / `baseline_instability` and the policy decision is `INCONCLUSIVE`, not `REGRESSION`. Baseline repeat is currently implemented for the staged Node, Python and Gradle adapters; the Maven deep engine reports an explicit stability coverage gap if requested.
 - Probes can be configured explicitly or derived from tests/routes/OpenAPI. Body-bearing probes (POST/PUT/PATCH/DELETE) must be configured explicitly; auto-derived probes are GET/HEAD only and skip templated paths (`:id`, `{id}`, `<id>`, `*`).
 
 ## Auth fixtures and external services

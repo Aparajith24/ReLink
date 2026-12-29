@@ -41,6 +41,12 @@ This runs the bundled Java SnakeYAML fixture and writes `relink-report.md`,
 
 The local executor used by the demo is not sandboxed. Use Docker for real repositories.
 
+Or run the same demo with only Docker installed (no Bun, Java or Maven on the host):
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work "$(docker build -q -f docker/demo.Dockerfile .)"
+```
+
 ### Install the CLI
 
 From a checkout:
@@ -86,6 +92,21 @@ relink --discover --repo /path/to/your/repo \
   --config-out relink.config.json
 
 relink --config relink.config.json \
+  --fail-on-regression --fail-on-unverified
+```
+
+In CI, read the config from the base ref so a pull request cannot silently remove probes:
+
+```bash
+relink --config relink.config.json --config-ref origin/main \
+  --fail-on-regression --fail-on-unverified
+```
+
+For noisy suites, enable the baseline self-check to classify flaky tests/probes as
+`INCONCLUSIVE` instead of making them look like upgrade regressions:
+
+```bash
+relink --config relink.config.json --noise-baseline \
   --fail-on-regression --fail-on-unverified
 ```
 

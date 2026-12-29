@@ -17,6 +17,7 @@ jobs:
       - uses: Aparajith24/ReLink/action@v0.1.2
         with:
           config: relink.config.json   # optional; supplies project, commands, runtime, probes
+          config-ref: ${{ github.event.pull_request.base.sha }}  # default; prevents a PR from editing away probes
           project: .
           base: ${{ github.event.pull_request.base.sha }}
           candidate: ${{ github.event.pull_request.head.sha }}
@@ -32,6 +33,8 @@ Requirements:
 - `fetch-depth: 0` so both refs are available.
 - Project toolchain/credentials in the runner.
 - `pull-requests: write` for PR comments (comments are skipped for fork PRs where the token is read-only).
+- The Action reads `config` from `config-ref` (defaults to `base`) so a pull request cannot remove a probe or weaken policy by editing `relink.config.json`.
+- The config file must exist at `config-ref`; create it on the base branch before enabling the check.
 - The Action installs Bun (default `1.4.4`), Java 21, Node 22 and Python 3.
 - With default `executor: docker`, the Action builds the sandbox images before verification; use `network: registry` (explicit opt-in) when package downloads are needed, or `executor: local` for trusted runner-only execution.
 - Action examples are pinned to git tag `v0.1.2`.
@@ -64,6 +67,14 @@ relink-docker   # build the five sandbox images from the packaged Dockerfiles
 Node 18+ is required for the bundled CLI. The package includes Dockerfiles, the Docker build helper, the demo fixture and `docs/`.
 
 ## Demo
+
+No local Bun/Java/Maven install is required if Docker is available:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work "$(docker build -q -f docker/demo.Dockerfile .)"
+```
+
+Without Docker:
 
 ```bash
 bun install

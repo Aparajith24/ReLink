@@ -5,16 +5,16 @@
 | Check | Result |
 | --- | --- |
 | `bun run typecheck` | Pass |
-| `bun run test` | **111 pass, 6 skip, 0 fail**; 679 `expect()` calls across 12 files; ~75s (6 Docker fixture tests skipped when Docker daemon unavailable; with Docker images available, 117 tests run) |
-| `bun run build:npm` | Pass; bundled `dist/cli.js` (`0.58 MB`) |
-| `npm pack --dry-run` | Pass; 16 files, 155.6 kB tarball (includes Dockerfiles, build helper and demo fixture) |
+| `bun run test` | **115 pass, 6 skip, 0 fail**; 700 `expect()` calls across 12 files; ~82s (6 Docker fixture tests skipped when Docker daemon unavailable; with Docker images available, 121 tests run) |
+| `bun run build:npm` | Pass; bundled `dist/cli.js` (`0.65 MB`) |
+| `npm pack --dry-run` | Pass; 24 files, 177.1 kB tarball (includes Dockerfiles, demo image and fixture) |
 | `mvn -q -f maven-plugin/pom.xml package -DskipTests` | Pass |
 | Hosted GitHub CI (`.github/workflows/ci.yml`) | Pass; tests, build, npm pack and Maven plugin build on Ubuntu |
 | Hosted ReLink Action workflow (`workflow_dispatch`) | Pass; tests `1/1` passed on both refs, policy `UNVERIFIED` without configured runtime probes, report/evidence artifacts uploaded |
 | Maven plugin end-to-end | Pass; `relink:0.1.0:verify` ran the CLI against `java-service` and wrote reports |
 | Fresh clone verification | Pass; `bun install`, `bun run demo` produced the expected `REGRESSION` (`200 → 500 → 200`) |
 
-The test files cover config/validation, state transitions, policy/classification, evidence and behavior graph, probe derivation, semantic assertions, response normalization, repeated probes, latency comparisons, secrets/redaction, monorepo services, submodule preparation, Docker isolation/timeout/cleanup, deterministic discovery/auto-config, smoke preflight, opt-in AI config planning/repair, and controlled regression fixtures.
+ The test files cover config/validation, state transitions, policy/classification, evidence and behavior graph, probe derivation, semantic assertions, response normalization, repeated probes, latency comparisons, secrets/redaction, monorepo services, submodule preparation, Docker isolation/timeout/cleanup, deterministic discovery/auto-config, smoke preflight, opt-in AI config planning/repair, controlled regression fixtures, shared seeded-database lifecycle, baseline noise/flakiness classification, and base-ref config loading.
 
 ## Controlled regression fixtures
 
@@ -26,7 +26,9 @@ The test files cover config/validation, state transitions, policy/classification
 | Java/Spring Gradle runtime fixture | Candidate endpoint returns `500` vs baseline `200`; policy `REGRESSION` in Docker |
 | Pre-existing failure fixture | Failures present on baseline and candidate are classified as `PRE_EXISTING_FAILURE` / `INCONCLUSIVE`, not attributed to the candidate |
 | Docker isolation/cleanup fixture | Host secrets/files are unavailable inside the container; default network denies egress; timeouts remove containers; worktrees are cleaned up; logs are secret-redacted |
-| Semantic assertion / repeated-probe fixture | JSON-path assertions pass on baseline and fail on candidate while HTTP status remains `200`; `repeat: 3` records latency stats/samples and normalization removes dynamic fields |
+ | Semantic assertion / repeated-probe fixture | JSON-path assertions pass on baseline and fail on candidate while HTTP status remains `200`; `repeat: 3` records latency stats/samples and normalization removes dynamic fields |
+ | Shared database / seed fixture | `runtime.data.reset: "shared"` runs baseline migrations and seed once, reuses the seeded data directory for the candidate (candidate migration runs, seed does not), and removes the shared directory after the run |
+ | Baseline noise / config-ref fixtures | Two identical baseline runs detect a baseline-flaky test and report `INCONCLUSIVE` / `TEST_INSTABILITY` instead of a candidate regression; `--config-ref` loads config from the base ref even when the candidate edits probes out |
 | Historical evidence fixture | Prior regression/probe/graph evidence is loaded, merged, used to prioritize risky probes, and produces recurrence recommendations |
 | Deterministic discovery / auto-config fixture | Node workspace, FastAPI (including `create_app` factories and `src/` layout), multi-module Spring Boot and unsupported-framework profiles are discovered; framework-specific startup/probes are derived; external services and env blockers are reported honestly; generated Node config runs live probes and catches a candidate-only `500` regression |
 | Framework probe derivation fixture | Mounted Express routers, Nest controller prefixes, Fastify route objects, Django `include()` prefixes and safe route filtering are derived without dynamic routes or unsafe methods |
