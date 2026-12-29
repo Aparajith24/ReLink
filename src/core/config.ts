@@ -44,6 +44,8 @@ export class ConfigError extends Error {
 
 export interface CliOptions {
   configPath?: string;
+  /** Load --config from this git ref instead of the working tree (e.g. origin/main). */
+  configRef?: string;
   repo?: string;
   project?: string;
   ecosystem?: ConfiguredEcosystem;
@@ -73,11 +75,13 @@ export interface CliOptions {
   aiEndpoint?: string;
   aiModel?: string;
   aiLog?: string;
+  noiseBaseline?: boolean;
   help?: boolean;
 }
 
 const VALUE_FLAGS: Record<string, keyof CliOptions> = {
   "--config": "configPath",
+  "--config-ref": "configRef",
   "--repo": "repo",
   "--project": "project",
   "--ecosystem": "ecosystem",
@@ -109,6 +113,7 @@ const BOOLEAN_FLAGS: Record<string, keyof CliOptions> = {
   "--auto-config": "autoConfig",
   "--ignore-discovery-blockers": "ignoreDiscoveryBlockers",
   "--smoke": "smoke",
+  "--noise-baseline": "noiseBaseline",
   "--ai-config": "aiConfig",
   "--help": "help",
   "-h": "help",
@@ -723,7 +728,7 @@ function validateRuntimeDependencies(value: unknown, field: string): RuntimeDepe
   return deps;
 }
 
-function validateRefSyntax(value: unknown, field: string): string {
+export function validateRefSyntax(value: unknown, field: string): string {
   const ref = expectString(value, field);
   if (ref.startsWith("-")) fail(`${field} must not start with '-'`);
   if (!/^[A-Za-z0-9._/-]+$/.test(ref) || ref.includes("..") || ref.includes("@{") || ref.endsWith("/") || ref.endsWith(".lock")) {
@@ -890,10 +895,10 @@ function validateRuntimeData(value: unknown, field: string): RuntimeDataConfig {
   const obj = expectObject(value, field);
   rejectUnknownKeys(obj, ["reset", "migrate", "seed"], field);
   const resetRaw = obj.reset === undefined ? "per-ref" : expectString(obj.reset, `${field}.reset`);
-  if (resetRaw !== "per-ref") {
-    fail(`${field}.reset must be "per-ref"; shared database state between baseline and candidate is not supported`);
+  if (resetRaw !== "per-ref" && resetRaw !== "shared") {
+    fail(`${field}.reset must be "per-ref" or "shared"`);
   }
-  const data: RuntimeDataConfig = { reset: "per-ref" };
+  const data: RuntimeDataConfig = { reset: resetRaw };
   if (obj.migrate !== undefined) data.migrate = validateCommandList(obj.migrate, `${field}.migrate`);
   if (obj.seed !== undefined) data.seed = validateCommandList(obj.seed, `${field}.seed`);
   if ((data.migrate?.length ?? 0) === 0 && (data.seed?.length ?? 0) === 0) {
@@ -1148,11 +1153,12 @@ function parseRawVerification(raw: Record<string, unknown> | undefined, cli: Cli
     requireRuntimeProbes: true,
     failOnRegression: cli.failOnRegression ?? false,
     failOnUnverified: cli.failOnUnverified ?? false,
+    noiseBaseline: cli.noiseBaseline ?? false,
   };
   if (raw) {
     rejectUnknownKeys(
       raw,
-      ["requireBuild", "requireTests", "requireRuntimeProbes", "failOnRegression", "failOnUnverified"],
+      ["requireBuild", "requireTests", "requireRuntimeProbes", "failOnRegression", "failOnUnverified", "noiseBaseline"],
       "verification"
     );
     if (raw.requireBuild !== undefined) verification.requireBuild = expectBoolean(raw.requireBuild, "verification.requireBuild");
@@ -1162,9 +1168,11 @@ function parseRawVerification(raw: Record<string, unknown> | undefined, cli: Cli
     }
     if (raw.failOnRegression !== undefined) verification.failOnRegression = expectBoolean(raw.failOnRegression, "verification.failOnRegression");
     if (raw.failOnUnverified !== undefined) verification.failOnUnverified = expectBoolean(raw.failOnUnverified, "verification.failOnUnverified");
+    if (raw.noiseBaseline !== undefined) verification.noiseBaseline = expectBoolean(raw.noiseBaseline, "verification.noiseBaseline");
   }
   if (cli.failOnRegression !== undefined) verification.failOnRegression = cli.failOnRegression;
   if (cli.failOnUnverified !== undefined) verification.failOnUnverified = cli.failOnUnverified;
+  if (cli.noiseBaseline !== undefined) verification.noiseBaseline = cli.noiseBaseline;
   return verification;
 }
 
@@ -1202,7 +1210,8 @@ export function loadConfig(options: LoadConfigOptions): NormalizedConfig {
   }
 
   const sources: string[] = [];
-  if (cli.configPath) sources.push(`file:${path.resolve(cwd, cli.configPath)}`);
+  if (cli.configPath && cli.configRef) sources.push(`git:${cli.configRef}:${cli.configPath}`);
+  else if (cli.configPath) sources.push(`file:${path.resolve(cwd, cli.configPath)}`);
   else if (options.configObject !== undefined) sources.push("config:inline");
 
   const defaults = options.demoDefaults;
@@ -1443,16 +1452,20 @@ function suffixFileName(file: string, suffix: string): string {
  * output files are suffixed with the service name.
  */
 export function loadConfigs(options: LoadConfigOptions): NormalizedConfig[] {
-  if (!options.cli.configPath || options.configObject !== undefined) {
+  if (!options.cli.configPath) {
     return [loadConfig(options)];
   }
   const resolved = path.resolve(options.cwd ?? process.cwd(), options.cli.configPath);
   let parsed: unknown;
-  try {
-    parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
-  } catch (err) {
-    // Defer detailed error handling/messages to loadConfig.
-    return [loadConfig(options)];
+  if (options.configObject !== undefined) {
+    parsed = options.configObject;
+  } else {
+    try {
+      parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
+    } catch (err) {
+      // Defer detailed error handling/messages to loadConfig.
+      return [loadConfig(options)];
+    }
   }
   if (!isRecord(parsed) || parsed.services === undefined) {
     return [loadConfig(options)];
@@ -1530,7 +1543,7 @@ export function loadConfigs(options: LoadConfigOptions): NormalizedConfig[] {
       cli: options.cli,
       cwd: options.cwd,
       configObject: combined,
-      configDir: path.dirname(resolved),
+      configDir: options.configDir ?? path.dirname(resolved),
     });
     configs.push({
       ...config,

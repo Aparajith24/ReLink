@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -354,6 +355,174 @@ test("arithmetic smoke", () => { assert.equal(1 + 1, 2); });
       expect(result.evidence.history?.priorRuns).toBe(1);
       expect(result.evidence.history?.recommendations.join(" ")).toContain("prior occurrence");
       expect(result.reportMarkdown).toContain("Historical verification context");
+    },
+    60_000
+  );
+
+  test(
+    "classifies a baseline-flaky test as inconclusive instead of a candidate regression",
+    async () => {
+      const root = tempDir("relink-node-flaky-");
+      const repo = path.join(root, "flaky-service");
+      const marker = path.join(root, "flaky-marker.txt");
+      const testSource = `import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+test("existing flaky check", () => {
+  if (fs.existsSync(process.env.FLAKY_MARKER)) assert.fail("failed on repeat run");
+  fs.writeFileSync(process.env.FLAKY_MARKER, "seen");
+});
+`;
+      initGitRepo(
+        repo,
+        {
+          "package.json": JSON.stringify({ name: "flaky-service", version: "1.0.0", type: "module" }),
+          "server.js": `console.log("ok");\n`,
+          "test/flaky.test.mjs": testSource,
+        },
+        "baseline"
+      );
+      createBranch(repo, "upgrade");
+      commitFiles(
+        repo,
+        { "package.json": JSON.stringify({ name: "flaky-service", version: "1.0.1", type: "module" }) },
+        "upgrade"
+      );
+      checkout(repo, "main");
+
+      const configPath = writeConfig(path.join(root, "relink.config.json"), {
+        version: 1,
+        repo: "flaky-service",
+        project: ".",
+        ecosystem: "node",
+        execution: { mode: "local" },
+        base: "main",
+        candidate: "upgrade",
+        commands: {
+          install: [],
+          build: ["node", "--check", "server.js"],
+          test: ["node", "--test", "test/flaky.test.mjs"],
+          env: { FLAKY_MARKER: marker },
+        },
+        verification: { requireRuntimeProbes: false, noiseBaseline: true },
+        outputs: {
+          report: "report.md",
+          summary: "summary.json",
+          evidence: "evidence.json",
+          artifactsDir: "artifacts",
+        },
+      });
+      const config = loadConfig({ cli: { configPath }, cwd: root });
+      const result = await runVerification({ config, mode: "real" });
+      expect(result.evidence.policy.decision).toBe("INCONCLUSIVE");
+      expect(result.evidence.regressions).toHaveLength(0);
+      expect(result.evidence.stability?.baselineRepeatPerformed).toBe(true);
+      expect(result.evidence.stability?.noisyTests.length).toBeGreaterThan(0);
+      expect(
+        result.evidence.policy.classifications?.some((item) => item.category === "TEST_INSTABILITY")
+      ).toBe(true);
+    },
+    60_000
+  );
+
+  test(
+    "loads config from --config-ref so a PR cannot remove probes by editing config",
+    async () => {
+      const root = tempDir("relink-config-ref-");
+      const repo = path.join(root, "service");
+      const baseConfig = {
+        version: 1,
+        repo: ".",
+        project: ".",
+        ecosystem: "node",
+        base: "main",
+        candidate: "upgrade",
+        execution: { mode: "local" },
+        commands: {
+          install: [],
+          build: ["node", "--check", "server.js"],
+          test: ["node", "--test", "test/smoke.test.mjs"],
+        },
+        runtime: {
+          command: ["node", "server.js"],
+          readyPath: "/health",
+          startupTimeoutMs: 5000,
+          probeTimeoutMs: 2000,
+        },
+        probes: [{ name: "health", method: "GET", path: "/health" }],
+        verification: { requireRuntimeProbes: true },
+        outputs: {
+          report: "out/report.md",
+          summary: "out/summary.json",
+          evidence: "out/evidence.json",
+          artifactsDir: "out/artifacts",
+        },
+      };
+      initGitRepo(
+        repo,
+        {
+          "package.json": JSON.stringify({ name: "config-ref-service", version: "1.0.0", type: "module" }),
+          "server.js": `import http from "node:http";
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
+  res.writeHead(404); res.end();
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`,
+          "test/smoke.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.ok(true));`,
+          "relink.config.json": JSON.stringify(baseConfig, null, 2),
+        },
+        "baseline"
+      );
+      createBranch(repo, "upgrade");
+      commitFiles(
+        repo,
+        {
+          "package.json": JSON.stringify({ name: "config-ref-service", version: "1.0.1", type: "module" }),
+          "relink.config.json": JSON.stringify(
+            {
+              ...baseConfig,
+              probes: [],
+              verification: { requireRuntimeProbes: false, requireBuild: false, requireTests: false },
+            },
+            null,
+            2
+          ),
+        },
+        "candidate removes probes"
+      );
+      const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src/cli.ts");
+      const evidencePath = path.join(root, "evidence.json");
+      execFileSync(
+        process.execPath,
+        [
+          "run",
+          cliPath,
+          "--repo",
+          repo,
+          "--config",
+          path.join(repo, "relink.config.json"),
+          "--config-ref",
+          "main",
+          "--executor",
+          "local",
+          "--out",
+          path.join(root, "report.md"),
+          "--json",
+          path.join(root, "summary.json"),
+          "--evidence",
+          evidencePath,
+        ],
+        { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 }
+      );
+      const evidence = readJson<{
+        policy: { decision: string };
+        config: { configSources: string[] };
+        probes: Array<{ probe: { name: string } }>;
+      }>(evidencePath);
+      expect(evidence.policy.decision).toBe("VERIFIED");
+      expect(evidence.probes.some((probe) => probe.probe.name === "health")).toBe(true);
+      expect(evidence.config.configSources.some((source) => source.startsWith("git:main:"))).toBe(true);
     },
     60_000
   );

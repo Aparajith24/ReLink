@@ -43,6 +43,7 @@ export interface JavaAdapterRunOptions {
   secretValues?: Record<string, string>;
   runId: string;
   mode: RunMode;
+  sharedDataRoot?: string;
   history?: HistoricalContext;
 }
 
@@ -442,6 +443,8 @@ export class JavaSpringAdapter {
               commitSha: input.commitSha,
               env,
               secretValues: options.secretValues,
+              ...(options.sharedDataRoot ? { sharedDataRoot: options.sharedDataRoot } : {}),
+              dataPhase: input.refName === "baseline" ? "baseline" : "candidate",
               ...(options.history ? { history: options.history } : {}),
             };
             return runRuntimeProbes(runtimeContext, {

@@ -64,6 +64,7 @@ function minimalEvidence(): RunEvidence {
         requireRuntimeProbes: true,
         failOnRegression: true,
         failOnUnverified: false,
+        noiseBaseline: false,
       },
       commands: {},
       runtime: {

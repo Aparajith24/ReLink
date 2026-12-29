@@ -126,7 +126,11 @@ export function classifyFailures(input: {
   }
 
   for (const failure of preExistingFailures) {
-    add(list, "PRE_EXISTING_FAILURE", "existing-check", failure);
+    if (failure.startsWith("baseline repeat ")) {
+      add(list, "TEST_INSTABILITY", "baseline-noise", failure);
+    } else {
+      add(list, "PRE_EXISTING_FAILURE", "existing-check", failure);
+    }
   }
   for (const regression of regressions) {
     add(list, "CANDIDATE_REGRESSION", regression.kind, regression.message, {

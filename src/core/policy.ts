@@ -21,6 +21,8 @@ export interface PolicyInput {
   baseline: RefRun;
   candidate: RefRun;
   remediated?: RefRun;
+  /** Optional second execution of the baseline ref used to detect pre-existing test/probe flakiness. */
+  baselineRepeat?: RefRun;
   limitations: string[];
   diagnostics?: SetupDiagnostic[];
 }
@@ -30,6 +32,96 @@ export interface PolicyEvaluation {
   probeComparisons: ProbeComparison[];
   regressions: Regression[];
   preExistingFailures: string[];
+  stability: {
+    baselineRepeatPerformed: boolean;
+    noisyTests: string[];
+    noisyProbes: string[];
+    reason?: string;
+  };
+}
+
+export interface BaselineNoise {
+  noisyTests: string[];
+  noisyProbes: string[];
+  messages: string[];
+}
+
+function probeExecutionKey(execution: ProbeExecution): string {
+  const compareHash = execution.probe.compareBody
+    ? (execution.normalizedBodySha256 ?? execution.bodySha256)
+    : null;
+  return `${execution.status}|${execution.httpStatus ?? "null"}|${compareHash ?? ""}|${execution.failureReason ?? ""}`;
+}
+
+/** Compare two executions of the same baseline ref to identify flaky tests and probes. */
+export function detectBaselineNoise(baseline: RefRun, baselineRepeat: RefRun): BaselineNoise {
+  const noisyTests = new Set<string>();
+  const noisyProbes = new Set<string>();
+  const messages = new Set<string>();
+
+  const baselineTestNames = new Set(failureNames(baseline.tests));
+  const repeatTestNames = new Set(failureNames(baselineRepeat.tests));
+  const baselineTestsPass =
+    baseline.tests.status === "PASS" && baseline.tests.failed === 0;
+  const repeatTestsPass =
+    baselineRepeat.tests.status === "PASS" && baselineRepeat.tests.failed === 0;
+  if (baselineTestsPass !== repeatTestsPass) {
+    for (const name of new Set([...baselineTestNames, ...repeatTestNames])) {
+      if ((baselineTestNames.has(name)) !== (repeatTestNames.has(name))) {
+        noisyTests.add(name);
+      }
+    }
+    if (noisyTests.size === 0) noisyTests.add("existing tests");
+  }
+  for (const name of new Set([...baselineTestNames, ...repeatTestNames])) {
+    if (baselineTestNames.has(name) !== repeatTestNames.has(name)) {
+      noisyTests.add(name);
+    }
+  }
+  if (
+    baseline.tests.status !== baselineRepeat.tests.status ||
+    baseline.tests.failed !== baselineRepeat.tests.failed
+  ) {
+    if (noisyTests.size === 0) noisyTests.add("existing tests");
+  }
+  for (const name of noisyTests) {
+    messages.add(`baseline repeat test instability: ${name}`);
+  }
+
+  const baselineProbes = new Map(
+    (baseline.runtime?.probes ?? []).map((execution) => [execution.probe.name, execution])
+  );
+  const repeatProbes = new Map(
+    (baselineRepeat.runtime?.probes ?? []).map((execution) => [execution.probe.name, execution])
+  );
+  for (const name of new Set([...baselineProbes.keys(), ...repeatProbes.keys()])) {
+    const first = baselineProbes.get(name);
+    const second = repeatProbes.get(name);
+    let noisy = false;
+    if (!first || !second) {
+      noisy = true;
+    } else if (probeExecutionKey(first) !== probeExecutionKey(second)) {
+      noisy = true;
+    } else if (
+      first.status === "PASS" &&
+      second.status === "PASS" &&
+      (first.probe.compareBody || second.probe.compareBody) &&
+      (first.normalizedBodySha256 ?? first.bodySha256) !==
+        (second.normalizedBodySha256 ?? second.bodySha256)
+    ) {
+      noisy = true;
+    }
+    if (noisy) {
+      noisyProbes.add(name);
+      messages.add(`baseline repeat probe instability: ${name}`);
+    }
+  }
+
+  return {
+    noisyTests: Array.from(noisyTests).sort(),
+    noisyProbes: Array.from(noisyProbes).sort(),
+    messages: Array.from(messages),
+  };
 }
 
 function executionByProbe(
@@ -473,7 +565,8 @@ function addCoverageIssue(
 
 function collectCoverage(
   input: PolicyInput,
-  probeComparisons: ProbeComparison[]
+  probeComparisons: ProbeComparison[],
+  noise: BaselineNoise = { noisyTests: [], noisyProbes: [], messages: [] }
 ): {
   coverage: CheckCoverage;
   preExisting: string[];
@@ -495,6 +588,14 @@ function collectCoverage(
     unverified: [],
     incomplete: [],
   };
+  if (config.verification.noiseBaseline && !input.baselineRepeat) {
+    addCoverageIssue(
+      coverage,
+      "stability",
+      "UNVERIFIED",
+      "baseline noise check was requested but no second baseline run was performed"
+    );
+  }
 
   const baselineAuth = new Map(
     (baseline.runtime?.auth ?? []).map((fixture) => [fixture.name, fixture])
@@ -570,8 +671,15 @@ function collectCoverage(
   }
 
   const testClassification = classifyTests(baseline.tests, candidate.tests);
-  extraRegressions.push(...testClassification.regressions);
+  const noisyTestSet = new Set(noise.noisyTests);
+  for (const regression of testClassification.regressions) {
+    const isNoisy =
+      noisyTestSet.has(regression.name) ||
+      (regression.kind === "test" && noisyTestSet.has("existing tests"));
+    if (!isNoisy) extraRegressions.push(regression);
+  }
   preExisting.push(...testClassification.preExistingFailures);
+  preExisting.push(...noise.messages);
 
   if (required.includes("tests")) {
     const baseTestStatus = baseline.tests.status;
@@ -635,12 +743,17 @@ function collectCoverage(
       const unknown = probeComparisons.filter((comparison) => comparison.classification === "unknown");
       const unverified = probeComparisons.filter((comparison) => comparison.classification === "unverified");
       const failedComparisons = probeComparisons.filter(
-        (comparison) => comparison.classification === "unchanged_failure" || comparison.classification === "behavior_changed"
+        (comparison) =>
+          comparison.classification === "unchanged_failure" ||
+          comparison.classification === "behavior_changed" ||
+          comparison.classification === "baseline_instability"
       );
       for (const comparison of failedComparisons) {
         const detail = `probe ${comparison.probe.name} (${comparison.probe.method} ${comparison.probe.path}): ${comparison.reasons.join("; ")}`;
         if (comparison.classification === "unchanged_failure") {
           preExisting.push(detail);
+        } else if (comparison.classification === "baseline_instability") {
+          preExisting.push(`${detail} — baseline was not stable across identical runs`);
         } else {
           preExisting.push(`${detail} — behaviour changed; improvement not verified`);
         }
@@ -691,7 +804,25 @@ export function evaluatePolicy(input: PolicyInput): PolicyEvaluation {
     candidate.runtime,
     remediated?.runtime
   );
-  const coverageResult = collectCoverage(input, probeResult.comparisons);
+  const noise: BaselineNoise = input.baselineRepeat
+    ? detectBaselineNoise(baseline, input.baselineRepeat)
+    : { noisyTests: [], noisyProbes: [], messages: [] };
+  if (noise.noisyProbes.length > 0) {
+    const noisyProbeSet = new Set(noise.noisyProbes);
+    for (const comparison of probeResult.comparisons) {
+      if (!noisyProbeSet.has(comparison.probe.name)) continue;
+      comparison.classification = "baseline_instability";
+      comparison.status = "UNKNOWN";
+      comparison.reasons = [
+        ...comparison.reasons,
+        "probe changed between two identical baseline runs; candidate comparison is inconclusive",
+      ];
+    }
+    probeResult.regressions = probeResult.regressions.filter(
+      (regression) => !regression.probe || !noisyProbeSet.has(regression.probe)
+    );
+  }
+  const coverageResult = collectCoverage(input, probeResult.comparisons, noise);
   const regressions = [...coverageResult.extraRegressions, ...probeResult.regressions];
   // De-duplicate regression IDs while preserving order.
   const seenRegressionIds = new Set<string>();
@@ -776,6 +907,12 @@ export function evaluatePolicy(input: PolicyInput): PolicyEvaluation {
     probeComparisons: probeResult.comparisons,
     regressions: uniqueRegressions,
     preExistingFailures: policy.preExistingFailures,
+    stability: {
+      baselineRepeatPerformed: Boolean(input.baselineRepeat),
+      noisyTests: noise.noisyTests,
+      noisyProbes: noise.noisyProbes,
+      ...(noise.messages.length > 0 ? { reason: noise.messages.join("; ") } : {}),
+    },
   };
 }
 

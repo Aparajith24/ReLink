@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ArtifactStore } from "./artifacts.js";
 import { createExecutionEnvironment, resolveSecretValues } from "./engine.js";
@@ -256,6 +257,7 @@ export async function runSmokeVerification(options: SmokeOptions): Promise<Smoke
   let commands: CommandRecord[] = [];
   let probes: ProbeExecution[] = [];
   let runtimeStages: LifecycleStage[] = [];
+  let sharedDataRoot: string | undefined;
   let candidateCommit: string | null = null;
   let finalStatus: SmokeStatus = "BLOCKED";
   let resultRef: SmokeResult | undefined;
@@ -472,6 +474,14 @@ export async function runSmokeVerification(options: SmokeOptions): Promise<Smoke
       return finish("FAIL");
     }
 
+    if (config.runtime.data?.reset === "shared") {
+      if (config.execution.mode === "docker" && env.cacheRoot) {
+        sharedDataRoot = path.join(env.cacheRoot, ".relink-shared-data", runId);
+        fs.mkdirSync(sharedDataRoot, { recursive: true, mode: 0o777 });
+      } else {
+        sharedDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), `relink-smoke-shared-${runId}-`));
+      }
+    }
     const context: AdapterContext = {
       repoRoot: config.repo,
       projectDir,
@@ -483,6 +493,8 @@ export async function runSmokeVerification(options: SmokeOptions): Promise<Smoke
       commitSha: candidateCommit,
       env,
       secretValues,
+      ...(sharedDataRoot ? { sharedDataRoot } : {}),
+      dataPhase: "single",
     };
     const runtimeStartedAt = new Date().toISOString();
     const runtimeStartedMs = Date.now();
@@ -551,6 +563,14 @@ export async function runSmokeVerification(options: SmokeOptions): Promise<Smoke
       } catch (err) {
         cleanupOk = false;
         cleanupMessage = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (sharedDataRoot) {
+      try {
+        fs.rmSync(sharedDataRoot, { recursive: true, force: true });
+      } catch (err) {
+        cleanupOk = false;
+        cleanupMessage = cleanupMessage ?? (err instanceof Error ? err.message : String(err));
       }
     }
     if (env) {

@@ -646,6 +646,96 @@ server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
     expect(new Set(dataDirs).size).toBe(2);
     for (const dir of dataDirs) expect(fs.existsSync(dir)).toBe(false);
   }, 60_000);
+
+  test("shared data mode keeps baseline seed state for candidate and cleans up after the run", async () => {
+    const root = tempDir("relink-data-shared-");
+    const repo = path.join(root, "repo");
+    const seedFile = path.join(root, "seed-state.txt");
+    initGitRepo(
+      repo,
+      {
+        "package.json": JSON.stringify({ name: "shared-data-app", version: "1.0.0", type: "module" }),
+        "dep.js": `import fs from "node:fs";
+import path from "node:path";
+import net from "node:net";
+const dir = process.env.RELINK_PGDATA;
+fs.mkdirSync(dir, { recursive: true });
+const marker = path.join(dir, "dep-state.txt");
+const existed = fs.existsSync(marker);
+if (!existed) fs.writeFileSync(marker, "baseline\\n");
+console.log("DATA_DIR=" + dir);
+console.log("DEP_STATE=" + (existed ? "REUSED" : "FRESH"));
+net.createServer((socket) => socket.end()).listen(Number(process.env.DEP_PORT), "127.0.0.1");
+`,
+        "migrate.js": `console.log("MIGRATE");\n`,
+        "seed.js": `import fs from "node:fs";\nfs.writeFileSync(process.env.SHARED_SEED_FILE, "seeded-by-baseline");\n`,
+        "server.js": `import fs from "node:fs";
+import http from "node:http";
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") { res.writeHead(200); res.end("ok"); return; }
+  if (req.url === "/seeded") {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end(fs.existsSync(process.env.SHARED_SEED_FILE) ? fs.readFileSync(process.env.SHARED_SEED_FILE, "utf8") : "missing");
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+server.listen(Number(process.env.PORT ?? "0"), "127.0.0.1");
+`,
+        "test/smoke.test.mjs": `import test from "node:test"; import assert from "node:assert/strict"; test("smoke", () => assert.ok(true));`,
+      },
+      "baseline"
+    );
+    createBranch(repo, "upgrade");
+    commitFiles(repo, { "package.json": JSON.stringify({ name: "shared-data-app", version: "1.0.1", type: "module" }) }, "upgrade");
+    checkout(repo, "main");
+
+    const configPath = writeConfig(path.join(root, "config.json"), {
+      version: 1,
+      repo: "repo",
+      project: ".",
+      ecosystem: "node",
+      base: "main",
+      candidate: "upgrade",
+      execution: { mode: "local" },
+      commands: { install: [], build: ["node", "--check", "server.js"], test: ["node", "--test", "test/smoke.test.mjs"] },
+      runtime: {
+        command: ["node", "server.js"],
+        readyPath: "/health",
+        startupTimeoutMs: 5000,
+        probeTimeoutMs: 2000,
+        env: { SHARED_SEED_FILE: seedFile },
+        dependencies: [
+          { name: "postgres", command: ["node", "dep.js"], portEnv: "DEP_PORT", readiness: { type: "tcp" }, startupTimeoutMs: 5000 },
+        ],
+        data: {
+          reset: "shared",
+          migrate: [["node", "migrate.js"]],
+          seed: [["node", "seed.js"]],
+        },
+      },
+      probes: [
+        { name: "health", method: "GET", path: "/health" },
+        { name: "seeded", method: "GET", path: "/seeded", assertions: [{ type: "status", equals: 200 }] },
+      ],
+      verification: { requireRuntimeProbes: true },
+      outputs: { report: "out/report.md", summary: "out/summary.json", evidence: "out/evidence.json", artifactsDir: "out/artifacts" },
+    });
+    const config = loadConfig({ cli: { configPath }, cwd: root });
+    const result = await runVerification({ config, mode: "real" });
+    expect(result.evidence.policy.decision).toBe("VERIFIED");
+    expect(result.evidence.commands.filter((command) => command.label === "runtime-migrate-1")).toHaveLength(2);
+    expect(result.evidence.commands.filter((command) => command.label === "runtime-seed-1")).toHaveLength(1);
+    const depCommands = result.evidence.commands.filter((command) => command.label === "runtime-dependency-postgres");
+    expect(depCommands).toHaveLength(2);
+    const logs = depCommands.map((command) => fs.readFileSync(command.logArtifact!, "utf8"));
+    const dataDirs = logs.map((log) => /DATA_DIR=(\S+)/.exec(log)![1]);
+    expect(new Set(dataDirs).size).toBe(1);
+    expect(logs[0]).toContain("DEP_STATE=FRESH");
+    expect(logs[1]).toContain("DEP_STATE=REUSED");
+    expect(fs.existsSync(dataDirs[0])).toBe(false);
+    expect(fs.existsSync(seedFile)).toBe(true);
+  }, 60_000);
 });
 
 describe("auth fixtures and external services", () => {

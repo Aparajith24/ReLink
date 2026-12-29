@@ -393,10 +393,14 @@ describe("explicit configuration validation", () => {
       runtime: {
         command: ["node", "server.js"],
         readyPath: "/health",
-        data: { reset: "shared", migrate: [["node", "scripts/migrate.js"]] },
+        data: { reset: "shared", migrate: [["node", "scripts/migrate.js"]], seed: [["node", "scripts/seed.js"]] },
       },
     }));
-    expect(() => loadConfig({ cli: { configPath: sharedReset }, cwd: root })).toThrow(/reset must be "per-ref"/);
+    expect(loadConfig({ cli: { configPath: sharedReset }, cwd: root }).runtime.data).toEqual({
+      reset: "shared",
+      migrate: [["node", "scripts/migrate.js"]],
+      seed: [["node", "scripts/seed.js"]],
+    });
 
     const emptyData = writeConfig(path.join(root, "runtime-data-empty.json"), baseConfig({
       runtime: {

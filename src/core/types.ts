@@ -163,9 +163,9 @@ export interface AuthFixtureExecution {
   error?: string;
 }
 
-/** Per-ref data setup. `reset` is intentionally restricted to per-ref isolation. */
+/** Data setup. `per-ref` gives each ref an isolated database; `shared` migrates/seeds baseline once and runs candidate migrations against the same data. */
 export interface RuntimeDataConfig {
-  reset: "per-ref";
+  reset: "per-ref" | "shared";
   migrate?: string[][];
   seed?: string[][];
 }
@@ -394,7 +394,8 @@ export interface ProbeComparison {
     | "behavior_changed"
     | "fixed"
     | "unverified"
-    | "unknown";
+    | "unknown"
+    | "baseline_instability";
   status: CheckStatus;
   reasons: string[];
 }
@@ -683,6 +684,12 @@ export interface RunEvidence {
   tests: TestOutcome[];
   probes: ProbeExecution[];
   probeComparisons: ProbeComparison[];
+  stability?: {
+    baselineRepeatPerformed: boolean;
+    noisyTests: string[];
+    noisyProbes: string[];
+    reason?: string;
+  };
   runtimeStages?: Array<{ ref: RefName; stages: LifecycleStage[] }>;
   authFixtures?: Array<{ ref: RefName } & AuthFixtureExecution>;
   routeEvidence: RouteEvidence[];
@@ -716,6 +723,8 @@ export interface VerificationConfig {
   requireRuntimeProbes: boolean;
   failOnRegression: boolean;
   failOnUnverified: boolean;
+  /** Run the baseline ref twice to separate pre-existing test/probe noise from candidate regressions. */
+  noiseBaseline: boolean;
 }
 
 export interface RuntimeConfigSnapshot {
@@ -839,6 +848,10 @@ export interface NormalizedConfig {
 }
 
 export interface AdapterContext {
+  /** Shared per-run data directory used when runtime.data.reset is "shared". */
+  sharedDataRoot?: string;
+  /** Controls migration/seed behavior in shared-data mode. */
+  dataPhase?: "baseline" | "candidate" | "single";
   repoRoot: string;
   projectDir: string;
   config: NormalizedConfig;

@@ -251,9 +251,9 @@ function parseStackSetupFailure(text: string): { kind: RuntimeSetupCommand["kind
 }
 
 /**
- * Each ref gets its own database data directory. Docker containers are already
- * disposable per ref; local mode uses a temporary directory and removes it
- * during cleanup. An explicit dep.env value always wins.
+ * Per-ref isolation uses a fresh data directory for each ref. Shared mode uses
+ * one per-run directory (inside the mounted cache for Docker) so baseline seed
+ * data survives into the candidate run. An explicit dep.env value always wins.
  */
 function dependencyDataDirEnv(
   name: string,
@@ -267,6 +267,16 @@ function dependencyDataDirEnv(
   else if (/mongo/i.test(name)) key = "RELINK_MONGODATA";
   if (!key || existingEnv[key] !== undefined) return {};
   const safeName = name.replace(/[^A-Za-z0-9._-]/g, "_");
+  if (context.config.runtime.data?.reset === "shared" && context.sharedDataRoot) {
+    const dir = path.join(context.sharedDataRoot, safeName);
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      fs.chmodSync(dir, 0o777);
+    } catch {
+      // Best effort in local/Docker Desktop environments.
+    }
+    return { [key]: dir };
+  }
   if (context.env.mode === "local") {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), `relink-${context.refName}-${safeName}-`));
     localDataDirs.push(dir);
@@ -418,7 +428,11 @@ export async function runRuntimeProbes(
     }
     localDataDirs.length = 0;
   };
-  const setupCommands = runtimeSetupCommands(config.runtime);
+  const sharedData = config.runtime.data?.reset === "shared";
+  const dataPhase = context.dataPhase ?? (refName === "baseline" ? "baseline" : "candidate");
+  const setupCommands = runtimeSetupCommands(config.runtime).filter(
+    (command) => !(sharedData && dataPhase === "candidate" && command.kind === "seed")
+  );
   let service: ReturnType<AdapterContext["env"]["startService"]>;
   try {
     if (dependencyConfigs.length > 0 && env.mode === "docker" && env.startServiceStack) {

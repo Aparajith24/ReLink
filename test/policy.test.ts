@@ -39,6 +39,7 @@ function makeConfig(
       requireRuntimeProbes: true,
       failOnRegression: false,
       failOnUnverified: false,
+      noiseBaseline: false,
       ...verificationOverrides,
     },
     outputs: {
@@ -730,5 +731,34 @@ describe("verification policy", () => {
     });
     expect(result.policy.failureReasons?.some((reason) => reason.code === "APPLICATION_FAILED_TO_START")).toBe(true);
     expect(result.policy.failureReasons?.some((reason) => reason.code === "PROBE_EXECUTION_FAILED")).toBe(true);
+  });
+
+  test("marks probe noise between identical baseline runs as inconclusive", () => {
+    const baseline = makeRun("baseline", {
+      runtime: makeRuntime("baseline", [
+        makeExecution({ ref: "baseline", httpStatus: 200, status: "PASS" }),
+      ]),
+    });
+    const baselineRepeat = makeRun("baseline", {
+      runtime: makeRuntime("baseline", [
+        makeExecution({ ref: "baseline", httpStatus: 500, status: "FAIL" }),
+      ]),
+    });
+    const candidate = makeRun("candidate", {
+      runtime: makeRuntime("candidate", [
+        makeExecution({ ref: "candidate", httpStatus: 500, status: "FAIL" }),
+      ]),
+    });
+    const result = evaluatePolicy({
+      config: makeConfig({ requireRuntimeProbes: true }),
+      baseline,
+      candidate,
+      baselineRepeat,
+      limitations: [],
+    });
+    expect(result.policy.decision).toBe("INCONCLUSIVE");
+    expect(result.regressions).toHaveLength(0);
+    expect(result.probeComparisons[0]?.classification).toBe("baseline_instability");
+    expect(result.stability.noisyProbes).toEqual(["health"]);
   });
 });

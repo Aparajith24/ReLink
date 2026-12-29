@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +7,7 @@ import {
   ConfigError,
   loadConfigs,
   parseCliArgs,
+  validateRefSyntax,
   type CliOptions,
 } from "./core/config.js";
 import { createEphemeralDemoGitRepo } from "./core/demo.js";
@@ -41,6 +43,7 @@ Required unless provided by --config:
 
 Options:
   --config <path>           Explicit JSON configuration (schema version 1)
+  --config-ref <ref>        Load --config from this git ref instead of the working tree (recommended in CI)
   --ecosystem <name>        auto | java-spring | node | python (default: auto)
   --remediated <ref>        Optional repaired/alternative ref to verify too
   --out <path>              Markdown report path
@@ -61,6 +64,7 @@ Options:
   --config-out <path>       With --discover, write the generated config JSON to this path
   --ignore-discovery-blockers  With --auto-config, run even when discovery reported blockers
   --smoke                   Cheap candidate-only install/build/start/readiness/one-probe check (requires --config or auto-discovery)
+  --noise-baseline          Run baseline twice to distinguish flaky baseline tests/probes from candidate regressions
   --ai-config               Opt-in AI config proposal/repair; requires --auto-config or --smoke
   --ai-endpoint <url>       OpenAI-compatible chat-completions endpoint (default: OpenAI; env RELINK_AI_ENDPOINT)
   --ai-model <name>         AI model name (env RELINK_AI_MODEL; default: gpt-4o-mini)
@@ -116,6 +120,7 @@ function discoveryEffectiveCli(cli: CliOptions): CliOptions {
   return {
     ...cli,
     configPath: undefined,
+    configRef: undefined,
     repo: undefined,
     project: undefined,
     ecosystem: undefined,
@@ -127,6 +132,44 @@ function discoveryEffectiveCli(cli: CliOptions): CliOptions {
     configOut: undefined,
     ignoreDiscoveryBlockers: undefined,
   };
+}
+
+function loadConfigObjectFromGitRef(
+  cli: CliOptions,
+  cwd: string
+): { configObject: unknown; configDir: string } | undefined {
+  if (!cli.configRef) return undefined;
+  if (!cli.configPath) throw new ConfigError("--config-ref requires --config");
+  const ref = validateRefSyntax(cli.configRef, "--config-ref");
+  const repo = path.resolve(cwd, cli.repo ?? ".");
+  const configPath = path.resolve(cwd, cli.configPath);
+  const relative = path.relative(repo, configPath).replace(/\\/g, "/");
+  if (!relative || relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)) {
+    throw new ConfigError(`--config-ref requires --config to be inside the repository (${configPath})`);
+  }
+  const shown = spawnSync("git", ["show", `${ref}:${relative}`], {
+    cwd: repo,
+    encoding: "utf8",
+    timeout: 30_000,
+    maxBuffer: 4 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (shown.error || shown.status !== 0) {
+    throw new ConfigError(
+      `cannot load config ${relative} from ${ref}: ${
+        shown.error?.message ?? (shown.stderr.trim() || `git exited ${shown.status}`)
+      }`
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(shown.stdout);
+  } catch (err) {
+    throw new ConfigError(
+      `invalid JSON in ${relative} at ${ref}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  return { configObject: parsed, configDir: path.dirname(configPath) };
 }
 
 function writeConfigFile(filePath: string, config: Record<string, unknown>): string {
@@ -288,8 +331,12 @@ async function main(): Promise<void> {
       effectiveCli = demo.cli;
       mode = "demo";
     }
-    let configObject: Record<string, unknown> | undefined;
-    let configDir: string | undefined;
+  let configObject: unknown;
+  let configDir: string | undefined;
+  const configFromRef =
+    cli.configRef && !cli.autoConfig && !cli.demo
+      ? loadConfigObjectFromGitRef(cli, process.cwd())
+      : undefined;
     if (cli.autoConfig) {
       const repo = path.resolve(process.cwd(), cli.repo ?? ".");
       const profile = discoverRepository({
@@ -360,12 +407,16 @@ async function main(): Promise<void> {
       configDir = repo;
       effectiveCli = discoveryEffectiveCli(effectiveCli);
     }
+    if (configFromRef) {
+      configObject = configFromRef.configObject;
+      configDir = configFromRef.configDir;
+    }
     const configs =
       preloadedConfigs ??
       loadConfigs({
         cli: effectiveCli,
         cwd: process.cwd(),
-        ...(configObject ? { configObject, configDir } : {}),
+        ...(configObject !== undefined ? { configObject, configDir } : {}),
       });
     for (const config of configs) {
       if (cli.smoke) {

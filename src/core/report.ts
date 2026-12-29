@@ -117,6 +117,21 @@ export function renderVerificationReport(evidence: RunEvidence): string {
   lines.push("");
   for (const reason of policy.reasons) lines.push(`- ${cell(reason)}`);
   lines.push("");
+  if (evidence.stability) {
+    lines.push(
+      `- Baseline noise check: ${evidence.stability.baselineRepeatPerformed ? "performed" : "not performed"}${
+        evidence.stability.noisyTests.length > 0
+          ? `; noisy tests: ${evidence.stability.noisyTests.map((name) => `\`${cell(name)}\``).join(", ")}`
+          : ""
+      }${
+        evidence.stability.noisyProbes.length > 0
+          ? `; noisy probes: ${evidence.stability.noisyProbes.map((name) => `\`${cell(name)}\``).join(", ")}`
+          : ""
+      }`
+    );
+    if (evidence.stability.reason) lines.push(`- Stability detail: ${cell(evidence.stability.reason)}`);
+  }
+  lines.push("");
   const failureReasons = policy.failureReasons ?? [];
   if (failureReasons.length > 0) {
     lines.push("### Failure reasons and developer actions");
@@ -517,6 +532,7 @@ export function buildSummaryJson(evidence: RunEvidence): Record<string, unknown>
     regressions: evidence.regressions.map((regression) => regression.message),
     regressionDetails: evidence.regressions,
     preExistingFailures: evidence.preExistingFailures,
+    stability: evidence.stability ?? null,
     changedDependencies: evidence.dependencyChanges.map((change) => ({
       ecosystem: change.ecosystem,
       artifact: change.name,

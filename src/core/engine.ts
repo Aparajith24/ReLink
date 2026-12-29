@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ArtifactStore, sha256 } from "./artifacts.js";
 import { ConfigError, loadConfig, type CliOptions, type LoadConfigOptions } from "./config.js";
@@ -302,12 +303,25 @@ export async function runVerification(
   let baselineRun: RefRun | undefined;
   let candidateRun: RefRun | undefined;
   let remediatedRun: RefRun | undefined;
+  let baselineRepeatRun: RefRun | undefined;
   let dependencyChanges: DependencyChange[] = [];
   let routeEvidence: RouteEvidence[] = [];
   let adapterCommands: CommandRecord[] = [];
   let remediationEvidence: RunEvidence["remediation"] = [];
   let probeSpecsForConfig: RunEvidence["config"]["probes"] = config.probes;
   let capabilities: RunEvidence["capabilities"] = [];
+  let sharedDataRoot: string | undefined;
+  const cleanupSharedData = () => {
+    if (!sharedDataRoot) return;
+    try {
+      fs.rmSync(sharedDataRoot, { recursive: true, force: true });
+    } catch (err) {
+      limitations.add(
+        `shared data cleanup failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    sharedDataRoot = undefined;
+  };
 
   try {
     stateMachine.transition("validating");
@@ -331,6 +345,19 @@ export async function runVerification(
     if (fatalPreflight) {
       throw new Error(`environment preflight failed: ${fatalPreflight.message}`);
     }
+    if (config.runtime.data?.reset === "shared") {
+      if (config.execution.mode === "docker" && env.cacheRoot) {
+        sharedDataRoot = path.join(env.cacheRoot, ".relink-shared-data", runId);
+        fs.mkdirSync(sharedDataRoot, { recursive: true, mode: 0o777 });
+        try {
+          fs.chmodSync(sharedDataRoot, 0o777);
+        } catch {
+          // Best effort; the mounted cache is world-writable in Docker mode.
+        }
+      } else {
+        sharedDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), `relink-shared-${runId}-`));
+      }
+    }
 
     const configuredProjectDir = path.join(config.repo, config.project);
     const useGradle =
@@ -340,6 +367,11 @@ export async function runVerification(
     if (config.ecosystem === "java-spring" && !useGradle) {
       const javaAdapter = new JavaSpringAdapter();
       capabilities = javaAdapter.capabilities();
+      if (config.verification.noiseBaseline) {
+        limitations.add(
+          "baseline noise check is not implemented for the Maven deep engine; verify with a staged adapter or rerun without noiseBaseline"
+        );
+      }
       stateMachine.transition("verifying");
       const output = await javaAdapter.runAll({
         config,
@@ -349,6 +381,7 @@ export async function runVerification(
         runId,
         mode,
         ...(historicalBase ? { history: historicalBase } : {}),
+        ...(sharedDataRoot ? { sharedDataRoot } : {}),
       });
       baselineRun = output.baseline;
       candidateRun = output.candidate;
@@ -380,6 +413,21 @@ export async function runVerification(
       worktrees.push(baselineWt);
       collectedDiagnostics.push(...baselineWt.setupDiagnostics);
       env.registerWorkspace(baselineWt.worktreeDir);
+      const baselineRepeatWt = config.verification.noiseBaseline
+        ? await createWorktree(
+            gitEnv,
+            config.repo,
+            "baseline",
+            config.base,
+            baseCommit,
+            config.project
+          )
+        : undefined;
+      if (baselineRepeatWt) {
+        worktrees.push(baselineRepeatWt);
+        collectedDiagnostics.push(...baselineRepeatWt.setupDiagnostics);
+        env.registerWorkspace(baselineRepeatWt.worktreeDir);
+      }
       const candidateWt = await createWorktree(
         gitEnv,
         config.repo,
@@ -430,12 +478,19 @@ export async function runVerification(
         commitSha,
         env,
         secretValues,
+        ...(sharedDataRoot ? { sharedDataRoot } : {}),
+        dataPhase: refName === "baseline" ? ("baseline" as const) : ("candidate" as const),
         ...(historicalBase ? { history: historicalBase } : {}),
       });
 
       baselineRun = await adapter.verifyRef(
         makeContext("baseline", config.base, baseCommit, baselineWt.projectDir)
       );
+      baselineRepeatRun = baselineRepeatWt
+        ? await adapter.verifyRef(
+            makeContext("baseline", config.base, baseCommit, baselineRepeatWt.projectDir)
+          )
+        : undefined;
       candidateRun = await adapter.verifyRef(
         makeContext("candidate", config.candidate, candidateCommit, candidateWt.projectDir)
       );
@@ -450,6 +505,7 @@ export async function runVerification(
       await cleanupWorktrees(worktrees, limitations);
       probeSpecsForConfig = config.probes;
     }
+    cleanupSharedData();
 
     if (!baselineRun || !candidateRun) {
       throw new Error("internal error: verification did not produce baseline and candidate runs");
@@ -485,6 +541,7 @@ export async function runVerification(
       baseline: baselineRun,
       candidate: candidateRun,
       remediated: remediatedRun,
+      ...(baselineRepeatRun ? { baselineRepeat: baselineRepeatRun } : {}),
       limitations: provisionalLimitations,
       diagnostics: allDiagnostics,
     });
@@ -587,6 +644,7 @@ export async function runVerification(
       tests: allTests,
       probes: allProbes,
       probeComparisons: evaluation.probeComparisons,
+      stability: evaluation.stability,
       ...(runtimeStages.length > 0 ? { runtimeStages } : {}),
       ...(authFixtures.length > 0 ? { authFixtures } : {}),
       routeEvidence,
@@ -651,6 +709,7 @@ export async function runVerification(
   } catch (err) {
     stateMachine.fail(err);
     await cleanupWorktrees(worktrees, limitations);
+    cleanupSharedData();
     try {
       const failurePayload = {
         schemaVersion: "relink.failure.v1",
