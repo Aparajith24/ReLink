@@ -5,6 +5,10 @@ inputs:
     description: Optional path to relink.config.json relative to the repository root
     required: false
     default: ""
+  config-ref:
+    description: Git ref to read config from (defaults to base so a PR cannot remove probes by editing config)
+    required: false
+    default: ""
   project:
     description: Project path inside the repository (Maven, Node or Python); ignored when config selects one
     required: false
@@ -110,6 +114,7 @@ runs:
         RELINK_HOME: ${{ github.action_path }}/..
         WORKSPACE: ${{ github.workspace }}
         CONFIG: ${{ inputs.config }}
+        CONFIG_REF: ${{ inputs.config-ref }}
         PROJECT: ${{ inputs.project }}
         BASE: ${{ inputs.base }}
         CANDIDATE: ${{ inputs.candidate }}
@@ -127,7 +132,7 @@ runs:
         cd "$RELINK_HOME"
         args=(--repo "$WORKSPACE" --base "$BASE" --candidate "$CANDIDATE" --out "$OUT_PATH" --json "$SUMMARY_PATH" --evidence "$EVIDENCE_PATH" --executor "$EXECUTOR" --network "$NETWORK")
         if [ -n "$CONFIG" ]; then
-          args+=(--config "$WORKSPACE/$CONFIG")
+          args+=(--config "$WORKSPACE/$CONFIG" --config-ref "${CONFIG_REF:-$BASE}")
         else
           args+=(--project "$PROJECT")
         fi
