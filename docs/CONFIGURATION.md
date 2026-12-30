@@ -372,3 +372,18 @@ For explicit configuration, user-required external services can be declared and 
 ```
 
 Modes are `user-required` (missing required env variables abort before execution), `mock` (explicit local mock configuration), and `disabled`. Relink never invents credentials or automatically mocks external SaaS APIs.
+
+## Finding ingestion and attachment
+
+CLI options:
+
+- `--ingest osv|snyk|dependabot|renovate`: parse input into the normalized `relink.findings.v1` schema.
+- `--input <path|->`: JSON input file, or `-` for stdin.
+- `--findings-out <path>`: write normalized findings JSON. Without it, JSON is printed to stdout and status messages go to stderr.
+- `--github-repo owner/name`: repository to fetch open Dependabot alerts from when ingesting Dependabot without `--input`.
+- `--github-token-env <name>`: environment variable containing a GitHub token. Defaults to `GITHUB_TOKEN` or `GH_TOKEN`, then falls back to GitHub App credentials (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` or `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_APP_INSTALLATION_ID`).
+- `--findings <path>`: attach a normalized findings document to a verification run. Accepted shapes are a `relink.findings.v1` document with a `findings` array, or a bare findings array.
+- `--webhook-event`, `--webhook-payload`, `--webhook-signature`, `--webhook-secret-env`, `--webhook-out`: verify and normalize GitHub webhook events.
+
+Findings are deduplicated by source, ecosystem, package, installed version, and advisory IDs. See
+[INTEGRATIONS.md](INTEGRATIONS.md) for accepted input shapes and webhook examples.

@@ -54,6 +54,77 @@ The plugin invokes `npx --yes relink-cli` by default (override `-Drelink.command
 
 The npm package name is `relink-cli` because `relink` is already claimed on the public registry.
 
+## Vulnerability finding ingestion
+
+Normalize findings from common scanners into a single JSON schema (`relink.findings.v1`):
+
+```bash
+relink --ingest osv --input osv.json --findings-out findings.json
+relink --ingest snyk --input snyk.json --findings-out findings.json
+relink --ingest renovate --input renovate-pr.json --findings-out findings.json
+relink --ingest dependabot --input dependabot-alerts.json --findings-out findings.json
+```
+
+Accepted input shapes:
+
+- `osv`: OSV JSON objects or arrays, `{ "vulns": [...] }`, and `{ "results": [{ "vulns": [...] }] }`.
+- `snyk`: Snyk CLI JSON with `vulnerabilities`, `issues`, or `vulns`; extracts package name, version, fixed versions, identifiers, manifest file, and severity.
+- `dependabot`: GitHub REST Dependabot alerts (`[{ dependency, security_advisory, security_vulnerability }]`) or GraphQL `vulnerabilityAlerts.nodes`.
+- `renovate`: update records (`updates`, `findings`, `upgrades`), or a Renovate PR object with `title`, `body`, and optional `files` (parses package name, from/to versions, GHSA/CVE references, manifest path, and ecosystem).
+
+Fetch open Dependabot alerts directly from the GitHub API:
+
+```bash
+GITHUB_TOKEN=... relink --ingest dependabot --github-repo owner/name --findings-out findings.json
+```
+
+GitHub App credentials are also supported. Set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` or
+`GITHUB_APP_PRIVATE_KEY_PATH`, and `GITHUB_APP_INSTALLATION_ID`. ReLink signs an RS256 App JWT and
+exchanges it for an installation token. Use `--github-token-env NAME` to read a token from a
+different environment variable.
+
+Attach normalized findings to a verification run:
+
+```bash
+relink --config relink.config.json --findings findings.json \
+  --fail-on-regression --fail-on-unverified
+```
+
+Findings appear in `relink-evidence.json` under `findings`, in `relink-summary.json`, and in the
+report section "Vulnerability findings".
+
+## GitHub App webhook handling
+
+Verify and normalize GitHub webhook payloads from the CLI:
+
+```bash
+RELINK_WEBHOOK_SECRET="$GITHUB_WEBHOOK_SECRET" \
+  relink --webhook-event pull_request \
+  --webhook-payload event.json \
+  --webhook-signature "sha256=..." \
+  --webhook-out event-plan.json
+```
+
+The CLI verifies the `X-Hub-Signature-256` HMAC before parsing, then emits a
+`relink.webhook.v1` document:
+
+- `pull_request`: repository, clone URL, installation ID, PR number, title, author, head/base refs
+  and SHAs, and dependency-upgrade detection (`updateSources` for Dependabot, Renovate, and
+  dependency PR heuristics).
+- `dependabot_alert` and `repository_vulnerability_alert`: parsed findings in the normalized
+  schema.
+- `ping` and unknown events: `{ "kind": "ignored" }`.
+
+The exported TypeScript helpers in `src/core/github-app.ts` include:
+
+- `createGitHubAppJwt`, `requestGitHubInstallationToken`, `resolveGitHubTokenFromEnv`
+- `verifyGitHubWebhookSignature`, `signGitHubWebhookPayload`, `handleGitHubWebhook`
+- `GitHubRestClient` methods: `listDependabotAlerts`, `listPullRequestFiles`, `createCheckRun`,
+  `updateCheckRun`, and `upsertPullRequestComment`
+
+A hosted service that receives webhooks, clones the repository, and triggers verification runs is
+not included yet; the webhook handling and API client layer are ready to build on.
+
 ## npm packaging
 
 ```bash

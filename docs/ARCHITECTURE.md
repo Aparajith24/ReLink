@@ -4,16 +4,18 @@ Relink is a TypeScript CLI with a language-neutral verification core and per-eco
 
 ## Components
 
-- `src/cli.ts` — argument parsing, discovery/auto-config/smoke/AI-planning flow, output paths and exit codes.
-- `src/core/` — configuration validation, framework profiles, run lifecycle, Git worktrees, local and Docker execution, runtime lifecycle, per-ref data lifecycle discovery/execution, external dependency inventory, auth fixture execution, probes, policy, failure classification, evidence, reports, redaction, historical context and AI configuration planning.
-- `src/adapters/` — Node/TypeScript, Python, Java Maven/Spring and Java Gradle adapters.
-- `src/verification-engine.ts` and Java/Spring helpers — deep Maven/Spring analysis (bytecode/JAR linkage, bytecode indexing, Spring route graph, JaCoCo coverage, test-derived probes, generated JUnit probes).
-- `docker/` — sandbox images for Node 22, Python 3.9/3.12/3.14 and JDK 21/Maven/Gradle, plus local database bootstrap helpers.
-- `action/` and `.github/workflows/` — GitHub composite Action and example workflow.
-- `maven-plugin/` — Maven plugin wrapper around the CLI.
-- `tools/bytecode-indexer/` — ASM helper used for Java bytecode indexing.
-- `java-service/` — controlled Maven SnakeYAML regression fixture.
-- `test/` — unit, integration and Docker fixtures.
+- `src/cli.ts` - argument parsing, discovery/auto-config/smoke/AI-planning flow, output paths and exit codes.
+- `src/core/` - configuration validation, framework profiles, run lifecycle, Git worktrees, local and Docker execution, runtime lifecycle, per-ref data lifecycle discovery/execution, external dependency inventory, auth fixture execution, probes, policy, failure classification, evidence, reports, redaction, historical context and AI configuration planning.
+- `src/core/findings.ts` - normalized vulnerability finding ingestion for OSV, Snyk, Dependabot alerts, and Renovate PRs/update records.
+- `src/core/github-app.ts` - GitHub App JWT creation, installation token exchange, webhook HMAC verification and event normalization, plus REST helpers for Dependabot alerts, check runs, and PR comments.
+- `src/adapters/` - Node/TypeScript, Python, Java Maven/Spring and Java Gradle adapters.
+- `src/verification-engine.ts` and Java/Spring helpers - deep Maven/Spring analysis (bytecode/JAR linkage, bytecode indexing, Spring route graph, JaCoCo coverage, test-derived probes, generated JUnit probes).
+- `docker/` - sandbox images for Node 22, Python 3.9/3.12/3.14 and JDK 21/Maven/Gradle, plus local database bootstrap helpers.
+- `action/` and `.github/workflows/` - GitHub composite Action and example workflow.
+- `maven-plugin/` - Maven plugin wrapper around the CLI.
+- `tools/bytecode-indexer/` - ASM helper used for Java bytecode indexing.
+- `java-service/` - controlled Maven SnakeYAML regression fixture.
+- `test/` - unit, integration and Docker fixtures.
 
 ## Execution flow
 
@@ -29,10 +31,10 @@ Relink is a TypeScript CLI with a language-neutral verification core and per-eco
 
 Every check is `PASS`, `FAIL`, `UNKNOWN` or `UNVERIFIED`. Overall policy is:
 
-- **`VERIFIED`** — required build/tests/runtime probes executed and no candidate-only regression or unknown blocker was found.
-- **`REGRESSION`** — a candidate-only regression was detected.
-- **`INCONCLUSIVE`** — verification ran, but pre-existing failures, ambiguous changes or unknowns prevent a clean conclusion.
-- **`UNVERIFIED`** — required verification coverage was missing or could not be executed.
+- **`VERIFIED`** - required build/tests/runtime probes executed and no candidate-only regression or unknown blocker was found.
+- **`REGRESSION`** - a candidate-only regression was detected.
+- **`INCONCLUSIVE`** - verification ran, but pre-existing failures, ambiguous changes or unknowns prevent a clean conclusion.
+- **`UNVERIFIED`** - required verification coverage was missing or could not be executed.
 
 Structured classifications: `PRE_EXISTING_FAILURE`, `CANDIDATE_REGRESSION`, `ENVIRONMENT_FAILURE`, `TOOL_FAILURE`, `TEST_INSTABILITY`, `SECURITY_UNRESOLVED`, `UNVERIFIED`.
 
@@ -49,10 +51,10 @@ Anything not listed is not claimed as supported.
 
 ## Evidence outputs
 
-- **Markdown report** — decision, coverage, execution matrix, dependency changes, probe comparison/assertions, regressions, pre-existing failures, route coverage, remediation suggestions, limitations, versions and commands.
-- **Summary JSON** (`relink.summary.v2`) — machine-readable policy, regressions, probes and refs.
-- **Evidence JSON** (`relink.evidence.v1`) — run/commit/config/execution metadata, commands with exit code/timing/hashes/log refs, tests, probes with assertion results, repeated samples and latency stats, runtime lifecycle stages, route evidence, historical context (`relink.history.v1`), limitations, policy and typed `relink.behavior-graph.v1`.
-- **Command logs** — under `<artifactsDir>/<runId>/logs/`; secrets redacted; response bodies are not stored (status/body hash/byte count only). Configured assertion actual values are recorded in evidence JSON (known secrets redacted).
+- **Markdown report** - decision, coverage, execution matrix, dependency changes, probe comparison/assertions, regressions, pre-existing failures, route coverage, remediation suggestions, limitations, versions and commands.
+- **Summary JSON** (`relink.summary.v2`) - machine-readable policy, regressions, probes and refs.
+- **Evidence JSON** (`relink.evidence.v1`) - run/commit/config/execution metadata, commands with exit code/timing/hashes/log refs, tests, probes with assertion results, repeated samples and latency stats, runtime lifecycle stages, route evidence, historical context (`relink.history.v1`), limitations, policy and typed `relink.behavior-graph.v1`.
+- **Command logs** - under `<artifactsDir>/<runId>/logs/`; secrets redacted; response bodies are not stored (status/body hash/byte count only). Configured assertion actual values are recorded in evidence JSON (known secrets redacted).
 
 If orchestration fails, worktrees/containers and per-ref local database data directories are cleaned up, a `relink.failure.v1` record is written and persisted logs are preserved. Database migration/seed failures are classified separately (`MIGRATION_COMMAND_FAILED`, `SEED_COMMAND_FAILED`, `MIGRATION_REQUIRED_NOT_CONFIGURED`, `SEED_REQUIRED_NOT_CONFIGURED`) and do not become candidate regressions when the same failure exists on baseline.
 
