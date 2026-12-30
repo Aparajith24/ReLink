@@ -76,6 +76,17 @@ export interface CliOptions {
   aiModel?: string;
   aiLog?: string;
   noiseBaseline?: boolean;
+  ingest?: string;
+  input?: string;
+  findingsOut?: string;
+  findings?: string;
+  githubRepo?: string;
+  githubTokenEnv?: string;
+  webhookEvent?: string;
+  webhookPayload?: string;
+  webhookSignature?: string;
+  webhookSecretEnv?: string;
+  webhookOut?: string;
   help?: boolean;
 }
 
@@ -101,6 +112,17 @@ const VALUE_FLAGS: Record<string, keyof CliOptions> = {
   "--ai-endpoint": "aiEndpoint",
   "--ai-model": "aiModel",
   "--ai-log": "aiLog",
+  "--ingest": "ingest",
+  "--input": "input",
+  "--findings-out": "findingsOut",
+  "--findings": "findings",
+  "--github-repo": "githubRepo",
+  "--github-token-env": "githubTokenEnv",
+  "--webhook-event": "webhookEvent",
+  "--webhook-payload": "webhookPayload",
+  "--webhook-signature": "webhookSignature",
+  "--webhook-secret-env": "webhookSecretEnv",
+  "--webhook-out": "webhookOut",
 };
 
 const BOOLEAN_FLAGS: Record<string, keyof CliOptions> = {
@@ -145,7 +167,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
       throw new ConfigError(`unknown option: ${flag}`);
     }
     const value = inlineValue ?? argv[++i];
-    if (value === undefined || value.startsWith("-")) {
+    if (value === undefined || (value.startsWith("-") && value !== "-")) {
       throw new ConfigError(`option ${flag} requires a value`);
     }
     (options[key] as string) = value;

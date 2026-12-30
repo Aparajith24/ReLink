@@ -24,6 +24,7 @@ import { evaluatePolicy } from "./policy.js";
 import { loadHistoricalContext, enrichHistoricalContext } from "./history.js";
 import { buildVerificationPlan } from "./plan.js";
 import { buildSummaryJson, renderVerificationReport } from "./report.js";
+import type { VulnerabilityFinding } from "./findings.js";
 import type {
   AIConfigPlanAudit,
   CheckOutcome,
@@ -224,6 +225,7 @@ export interface RunVerificationOptions {
   mode: RunMode;
   hostEnv?: NodeJS.ProcessEnv;
   aiPlan?: AIConfigPlanAudit;
+  findings?: VulnerabilityFinding[];
 }
 
 export async function runVerification(
@@ -662,6 +664,7 @@ export async function runVerification(
       },
       ...(historicalContext ? { history: historicalContext } : {}),
       ...(options.aiPlan ? { aiPlan: options.aiPlan } : {}),
+      ...(options.findings && options.findings.length > 0 ? { findings: options.findings } : {}),
     };
     evidence.behaviorGraph = buildBehaviourGraph(
       evidence,

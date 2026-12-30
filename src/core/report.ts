@@ -208,6 +208,19 @@ export function renderVerificationReport(evidence: RunEvidence): string {
     lines.push("");
   }
 
+  if (evidence.findings && evidence.findings.length > 0) {
+    lines.push("## 1d. Vulnerability findings");
+    lines.push("");
+    lines.push("| Source | Advisory IDs | Package | Installed | Fixed | Severity | Manifest |");
+    lines.push("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |");
+    for (const finding of evidence.findings) {
+      lines.push(
+        `| ${codeCell(finding.source)} | ${codeCell(finding.advisoryIds.join(", ") || "—")} | ${codeCell(`${finding.packageName} (${finding.ecosystem})`)} | ${codeCell(finding.installedVersion ?? "—")} | ${codeCell(finding.fixedVersion ?? "—")} | ${codeCell(finding.severity)} | ${codeCell(finding.manifestPath ?? "—")} |`
+      );
+    }
+    lines.push("");
+  }
+
   lines.push("## 2. Regression evidence");
   lines.push("");
   if (evidence.regressions.length === 0) {
@@ -574,6 +587,7 @@ export function buildSummaryJson(evidence: RunEvidence): Record<string, unknown>
       entities: evidence.behaviorGraph.entities.length,
       relations: evidence.behaviorGraph.relations.length,
     },
+    findings: evidence.findings ?? [],
     aiPlan: evidence.aiPlan
       ? {
           schemaVersion: evidence.aiPlan.schemaVersion,

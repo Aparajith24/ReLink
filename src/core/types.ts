@@ -1,4 +1,5 @@
 import type { ExecutionEnvironment } from "./executor.js";
+import type { VulnerabilityFinding } from "./findings.js";
 
 export type EcosystemId = "java-spring" | "node" | "python";
 
@@ -703,6 +704,7 @@ export interface RunEvidence {
   behaviorGraph: BehaviourGraph;
   history?: HistoricalContext;
   aiPlan?: AIConfigPlanAudit;
+  findings?: VulnerabilityFinding[];
 }
 
 // ---------------------------------------------------------------------------

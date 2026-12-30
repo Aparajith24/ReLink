@@ -17,6 +17,20 @@ import { GitValidationError } from "./core/git.js";
 import { buildVerificationPlan } from "./core/plan.js";
 import { buildAutoConfig, discoverRepository, DiscoveryError } from "./core/repo-discovery.js";
 import { formatSmokeReport, runSmokeVerification } from "./core/smoke.js";
+import {
+  buildFindingsDocument,
+  FindingError,
+  parseFindingSource,
+  parseFindings,
+  validateFindingsDocument,
+  type VulnerabilityFinding,
+} from "./core/findings.js";
+import {
+  GitHubAppError,
+  GitHubRestClient,
+  handleGitHubWebhook,
+  resolveGitHubTokenFromEnv,
+} from "./core/github-app.js";
 import type { RepositoryProfile } from "./core/repo-discovery.js";
 import type { SmokeResult } from "./core/smoke.js";
 import type {
@@ -69,6 +83,17 @@ Options:
   --ai-endpoint <url>       OpenAI-compatible chat-completions endpoint (default: OpenAI; env RELINK_AI_ENDPOINT)
   --ai-model <name>         AI model name (env RELINK_AI_MODEL; default: gpt-4o-mini)
   --ai-log <path>           Write an AI planning audit JSON log (requires --ai-config)
+  --findings <path>         Attach a normalized findings JSON document to the verification run/report
+  --ingest <source>         Ingest findings from osv | snyk | dependabot | renovate (requires --input or --github-repo for dependabot)
+  --input <path|->          Input JSON file for --ingest, or - for stdin
+  --findings-out <path>     Write normalized findings JSON to this path (default: stdout)
+  --github-repo <owner/name>  Repository to fetch open Dependabot alerts from (dependabot ingest)
+  --github-token-env <name>   Environment variable containing a GitHub token (default: GITHUB_TOKEN/GH_TOKEN; falls back to GitHub App credentials)
+  --webhook-event <name>    Verify and normalize a GitHub webhook event (e.g. pull_request, dependabot_alert)
+  --webhook-payload <path|->  Webhook JSON payload file, or - for stdin
+  --webhook-signature <sig> X-Hub-Signature-256 header value (sha256=...)
+  --webhook-secret-env <name>  Environment variable holding the webhook secret (default: GITHUB_WEBHOOK_SECRET)
+  --webhook-out <path>      Write normalized webhook event JSON to this path (default: stdout)
   --demo                    Explicit demo mode: ephemeral java-service fixture
   --help, -h                Show this message
 
@@ -81,6 +106,11 @@ Examples:
   Node:   bun run src/cli.ts --repo . --project web --base origin/main --candidate HEAD --fail-on-regression
   Python: bun run src/cli.ts --repo . --project api --base origin/main --candidate HEAD --fail-on-regression
   Demo:   bun run src/cli.ts --demo --out /tmp/relink-demo.md --fail-on-regression
+  OSV:    bun run src/cli.ts --ingest osv --input osv.json --findings-out findings.json
+  Snyk:   bun run src/cli.ts --ingest snyk --input snyk.json
+  Dependabot: bun run src/cli.ts --ingest dependabot --github-repo owner/name --findings-out dependabot.json
+  Renovate:  bun run src/cli.ts --ingest renovate --input renovate-pr.json
+  Webhook:   RELINK_WEBHOOK_SECRET=... bun run src/cli.ts --webhook-event pull_request --webhook-payload event.json --webhook-signature "sha256=..."
 `);
 }
 
@@ -177,6 +207,106 @@ function writeConfigFile(filePath: string, config: Record<string, unknown>): str
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
   fs.writeFileSync(resolved, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   return resolved;
+}
+
+function readTextInput(inputPath: string | undefined, label: string): string {
+  if (!inputPath) throw new ConfigError(`${label} requires an input path (use - for stdin)`);
+  if (inputPath === "-") return fs.readFileSync(0, "utf8");
+  const resolved = path.resolve(process.cwd(), inputPath);
+  if (!fs.existsSync(resolved)) throw new ConfigError(`${label} input file not found: ${resolved}`);
+  return fs.readFileSync(resolved, "utf8");
+}
+
+function writeJsonOutput(
+  filePath: string | undefined,
+  document: unknown,
+  successLabel: string
+): void {
+  const text = `${JSON.stringify(document, null, 2)}\n`;
+  if (filePath) {
+    const resolved = path.resolve(process.cwd(), filePath);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs.writeFileSync(resolved, text, "utf8");
+    console.error(`${successLabel}: ${resolved}`);
+  } else {
+    process.stdout.write(text);
+  }
+}
+
+async function runIngest(cli: CliOptions): Promise<void> {
+  const source = parseFindingSource(cli.ingest ?? "");
+  let findings: VulnerabilityFinding[];
+  if (source === "dependabot" && !cli.input) {
+    if (!cli.githubRepo) {
+      throw new ConfigError(
+        "Dependabot ingestion requires --input <file> or --github-repo <owner/name>"
+      );
+    }
+    const env: Record<string, string | undefined> = { ...process.env };
+    if (cli.githubTokenEnv) env.GITHUB_TOKEN = process.env[cli.githubTokenEnv];
+    const auth = await resolveGitHubTokenFromEnv(env);
+    const client = new GitHubRestClient({ token: auth.token });
+    findings = await client.listDependabotAlerts(cli.githubRepo, { state: "open" });
+    console.error(`GitHub authentication source: ${auth.source}`);
+  } else {
+    const text = readTextInput(cli.input, "--ingest");
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text) as unknown;
+    } catch (err) {
+      throw new ConfigError(
+        `invalid JSON in --input: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    findings = parseFindings(source, raw);
+  }
+  const document = buildFindingsDocument(source, findings);
+  writeJsonOutput(
+    cli.findingsOut,
+    document,
+    `Ingested ${document.count} finding(s) from ${source}`
+  );
+  if (!cli.findingsOut) {
+    console.error(`Ingested ${document.count} finding(s) from ${source}`);
+  }
+}
+
+function runWebhook(cli: CliOptions): void {
+  if (!cli.webhookEvent) throw new ConfigError("--webhook-event is required");
+  const payloadRaw = readTextInput(cli.webhookPayload, "--webhook-event");
+  const secretEnv = cli.webhookSecretEnv ?? "GITHUB_WEBHOOK_SECRET";
+  const secret = process.env[secretEnv];
+  if (!secret) {
+    throw new ConfigError(`webhook secret environment variable ${secretEnv} is not set`);
+  }
+  const event = handleGitHubWebhook({
+    event: cli.webhookEvent,
+    payloadRaw,
+    signature: cli.webhookSignature,
+    secret,
+  });
+  writeJsonOutput(
+    cli.webhookOut,
+    { schemaVersion: "relink.webhook.v1", ...event },
+    `Normalized ${cli.webhookEvent} webhook`
+  );
+}
+
+function loadFindingsForRun(cli: CliOptions): VulnerabilityFinding[] | undefined {
+  if (!cli.findings) return undefined;
+  const resolved = path.resolve(process.cwd(), cli.findings);
+  if (!fs.existsSync(resolved)) {
+    throw new ConfigError(`--findings file not found: ${resolved}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(resolved, "utf8")) as unknown;
+  } catch (err) {
+    throw new ConfigError(
+      `invalid JSON in --findings ${resolved}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  return validateFindingsDocument(parsed);
 }
 
 function writeAIConfigAudit(filePath: string | undefined, plan: AIConfigPlanAudit): void {
@@ -286,6 +416,23 @@ async function main(): Promise<void> {
   if (cli.help) {
     printUsage();
     return;
+  }
+  if (cli.ingest && cli.webhookEvent) {
+    throw new ConfigError("--ingest cannot be combined with --webhook-event");
+  }
+  if (cli.ingest) {
+    await runIngest(cli);
+    return;
+  }
+  if (cli.webhookEvent) {
+    runWebhook(cli);
+    return;
+  }
+  if (cli.findingsOut) {
+    throw new ConfigError("--findings-out requires --ingest");
+  }
+  if (cli.webhookPayload || cli.webhookSignature || cli.webhookSecretEnv || cli.webhookOut) {
+    throw new ConfigError("webhook options require --webhook-event");
   }
   if (cli.aiConfig && !cli.autoConfig && !cli.smoke) {
     throw new ConfigError("--ai-config requires --auto-config or --smoke");
@@ -418,6 +565,7 @@ async function main(): Promise<void> {
         cwd: process.cwd(),
         ...(configObject !== undefined ? { configObject, configDir } : {}),
       });
+    const attachedFindings = loadFindingsForRun(cli);
     for (const config of configs) {
       if (cli.smoke) {
         let smoke = await runSmokeVerification({
@@ -490,6 +638,7 @@ async function main(): Promise<void> {
         config,
         mode,
         ...(aiPlan ? { aiPlan } : {}),
+        ...(attachedFindings ? { findings: attachedFindings } : {}),
       });
       console.log(`\n${"=".repeat(92)}`);
       if (config.serviceName) console.log(`Service: ${config.serviceName}`);
@@ -519,7 +668,13 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  if (err instanceof ConfigError || err instanceof GitValidationError || err instanceof DiscoveryError) {
+  if (
+    err instanceof ConfigError ||
+    err instanceof GitValidationError ||
+    err instanceof DiscoveryError ||
+    err instanceof FindingError ||
+    err instanceof GitHubAppError
+  ) {
     console.error(`ReLink error: ${err.message}`);
   } else {
     console.error(err instanceof Error ? err.stack ?? err.message : String(err));
