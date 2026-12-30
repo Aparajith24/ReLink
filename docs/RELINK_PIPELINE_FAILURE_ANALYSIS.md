@@ -68,15 +68,15 @@ Setup changes recorded:
 
 | PR | Result | Dependency changes | Build/test result | Runtime probes executed | Classifications |
 | --- | --- | ---: | --- | ---: | --- |
-| `aiohttp-pydiscovery` | VERIFIED | 3 | PASS/PASS (347 tests) | 0 | — |
-| `aiohttp-platformdirs` | VERIFIED | 3 | PASS/PASS (345 tests) | 0 | — |
-| `fastapi-users-email` | VERIFIED | 1 | PASS/PASS (588 tests) | 0 | — |
-| `fastapi-users-redis` | VERIFIED | 1 | PASS/PASS (588 tests) | 0 | — |
+| `aiohttp-pydiscovery` | VERIFIED | 3 | PASS/PASS (347 tests) | 0 | - |
+| `aiohttp-platformdirs` | VERIFIED | 3 | PASS/PASS (345 tests) | 0 | - |
+| `fastapi-users-email` | VERIFIED | 1 | PASS/PASS (588 tests) | 0 | - |
+| `fastapi-users-redis` | VERIFIED | 1 | PASS/PASS (588 tests) | 0 | - |
 | `httpx-crypto` | INCONCLUSIVE | 1 | FAIL/FAIL same 4/1418 tests | 0 | PRE_EXISTING_FAILURE |
 | `httpx-group` | INCONCLUSIVE | 9 | FAIL/FAIL same 4/1418 tests | 0 | PRE_EXISTING_FAILURE |
-| `koa-accepts` | VERIFIED | 3 | PASS/PASS (643 tests) | 0 | — |
-| `nest-ws` | VERIFIED | 40 | PASS/PASS (8,291 tests) | 0 | — |
-| `nest-qs` | VERIFIED | 38 | PASS/PASS (8,291 tests) | 0 | — |
+| `koa-accepts` | VERIFIED | 3 | PASS/PASS (643 tests) | 0 | - |
+| `nest-ws` | VERIFIED | 40 | PASS/PASS (8,291 tests) | 0 | - |
+| `nest-qs` | VERIFIED | 38 | PASS/PASS (8,291 tests) | 0 | - |
 | `node-fetch-tsd` | INCONCLUSIVE | 1 | FAIL/FAIL same 1/1 test | 0 | PRE_EXISTING_FAILURE |
 | `care-backend` | INCONCLUSIVE | 1 | UNVERIFIED/UNVERIFIED; build/setup/runtime environment failures | 0 | ENVIRONMENT_FAILURE, PRE_EXISTING_FAILURE |
 | `api-diff-springdoc` | INCONCLUSIVE | 9 | FAIL/FAIL same 7/21 tests | 0 | PRE_EXISTING_FAILURE |

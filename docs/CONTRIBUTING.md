@@ -4,16 +4,16 @@ Contributions are welcome. Open an issue for substantial design changes; keep ch
 
 ## Repository layout
 
-- `src/cli.ts` — CLI argument parsing, demo mode and output paths.
-- `src/core/` — language-neutral config validation, run lifecycle, policy, plans, evidence, reporting, redaction, local/Docker execution, runtime probes, discovery, failure reasons and AI config planning.
-- `src/adapters/` — Node/TypeScript, Python, Java Maven/Spring and Java Gradle adapters.
-- `src/verification-engine.ts`, `maven-adapter.ts`, `spring-graph.ts`, `java-source-analyzer.ts`, `jacoco.ts`, `request-derivation.ts`, `test-generator.ts`, `bytecode-index.ts` — deep Java/Spring static analysis and legacy Maven verification engine.
-- `test/` — automated unit, integration and Docker fixtures.
-- `java-service/` — controlled Maven SnakeYAML regression fixture.
-- `action/`, `.github/workflows/`, `maven-plugin/` — CI wrappers.
-- `tools/bytecode-indexer/` — ASM helper invoked for Java bytecode indexing.
-- `docker/` — sandbox images for Node, Python (3.9/3.12/3.14) and Java, plus local database bootstrap scripts.
-- `docs/` — architecture, configuration, integration, security and validation docs.
+- `src/cli.ts` - CLI argument parsing, demo mode and output paths.
+- `src/core/` - language-neutral config validation, run lifecycle, policy, plans, evidence, reporting, redaction, local/Docker execution, runtime probes, discovery, failure reasons and AI config planning.
+- `src/adapters/` - Node/TypeScript, Python, Java Maven/Spring and Java Gradle adapters.
+- `src/verification-engine.ts`, `maven-adapter.ts`, `spring-graph.ts`, `java-source-analyzer.ts`, `jacoco.ts`, `request-derivation.ts`, `test-generator.ts`, `bytecode-index.ts` - deep Java/Spring static analysis and legacy Maven verification engine.
+- `test/` - automated unit, integration and Docker fixtures.
+- `java-service/` - controlled Maven SnakeYAML regression fixture.
+- `action/`, `.github/workflows/`, `maven-plugin/` - CI wrappers.
+- `tools/bytecode-indexer/` - ASM helper invoked for Java bytecode indexing.
+- `docker/` - sandbox images for Node, Python (3.9/3.12/3.14) and Java, plus local database bootstrap scripts.
+- `docs/` - architecture, configuration, integration, security and validation docs.
 
 ## Contributor checks
 
@@ -34,7 +34,7 @@ Docker fixtures skip when Docker or the sandbox images are unavailable; run `bun
 
 Sign off commits with `git commit -s` under the Developer Certificate of Origin (https://developercertificate.org/); no CLA is required. By contributing you agree your contributions are licensed under Apache-2.0. Do not submit code copied from incompatible licenses or employer-owned work without permission.
 
-**License:** Apache License 2.0 — see `LICENSE` and `NOTICE`.
+**License:** Apache License 2.0 - see `LICENSE` and `NOTICE`.
 
 ## Third-party notices
 

@@ -39,9 +39,9 @@
 
 | Public PR | Stack | Result | Runtime evidence |
 | --- | --- | --- | --- |
-| `nestjs/typescript-starter#397` — Vite lockfile upgrade | Node/TS | `VERIFIED` | `GET /` `200 / 200` with equal body SHA-256; ~38.5s |
-| `render-examples/render-workflows-examples-python#47` — FastAPI `0.165.0 → 0.165.2` (`web-service-api`) | Python | `VERIFIED` | `GET /healthz` `200 / 200`; `GET /jobs/not-a-run` expected `404 / 404`; ~115s (fresh dependency install) |
-| `aradovanJava/thermohub-cra-demo#11` — Spring Boot parent `4.1.2 → 4.2.0` (`thermohub-cra`) | Java/Spring | `INCONCLUSIVE` | `GET /actuator/health` `200 / 200`; authenticated `GET /api/devices` `200 / 200` with equal body SHA-256; Maven tests `39/39` passed on both refs; auto-derived unauthenticated `GET /api/devices/search` returned `401` on both refs (pre-existing probe failure); ~123.5s |
+| `nestjs/typescript-starter#397` - Vite lockfile upgrade | Node/TS | `VERIFIED` | `GET /` `200 / 200` with equal body SHA-256; ~38.5s |
+| `render-examples/render-workflows-examples-python#47` - FastAPI `0.165.0 → 0.165.2` (`web-service-api`) | Python | `VERIFIED` | `GET /healthz` `200 / 200`; `GET /jobs/not-a-run` expected `404 / 404`; ~115s (fresh dependency install) |
+| `aradovanJava/thermohub-cra-demo#11` - Spring Boot parent `4.1.2 → 4.2.0` (`thermohub-cra`) | Java/Spring | `INCONCLUSIVE` | `GET /actuator/health` `200 / 200`; authenticated `GET /api/devices` `200 / 200` with equal body SHA-256; Maven tests `39/39` passed on both refs; auto-derived unauthenticated `GET /api/devices/search` returned `401` on both refs (pre-existing probe failure); ~123.5s |
 
 A separate 16-PR Dependabot benchmark across Node, Python and Java produced **7 `VERIFIED`, 2 `REGRESSION`, 7 `INCONCLUSIVE` and 0 tool errors** after pipeline hardening; dependency changes were detected in **16/16** runs. That benchmark used library/broken-baseline repositories with no configured runtime service, so it produced **0 live runtime probes**; average runtime was 103.8s (median 68.5s, max 363s). The three application PRs above are the live-probe validation; the ThermoHub rerun is honestly `INCONCLUSIVE` because of a pre-existing failing derived probe.
 

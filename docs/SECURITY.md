@@ -38,4 +38,4 @@
 - Maven deep verification uses configured `commands.build`/`commands.test` when supplied, otherwise `mvn test`; `commands.env` is passed to Maven/setup commands and a local `mvnw` wrapper is detected. Deep Java analysis still runs host-side `jar`/`javap`/ASM helpers against container artifacts.
 
 Report security issues privately via GitHub security advisories:
-https://github.com/Aparajith24/ReLink/security/advisories/new — do not open public issues for vulnerabilities. Include affected commit/version, reproduction and impact; redact secrets/logs.
+https://github.com/Aparajith24/ReLink/security/advisories/new - do not open public issues for vulnerabilities. Include affected commit/version, reproduction and impact; redact secrets/logs.
