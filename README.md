@@ -2,54 +2,67 @@
 
 [![CI](https://github.com/Aparajith24/ReLink/actions/workflows/ci.yml/badge.svg)](https://github.com/Aparajith24/ReLink/actions/workflows/ci.yml)
 
-Relink checks whether a software update changes how your application behaves.
+**Verify that a dependency upgrade doesn't break your app — before you merge it.**
 
-It runs the old and new versions of your project, executes the build, tests and HTTP checks, and
-compares the results. You get a clear answer: **VERIFIED**, **REGRESSION**, **INCONCLUSIVE** or
-**UNVERIFIED**.
+Security tools tell you to upgrade a library. Your tests pass. Then production breaks.
 
-For example, your tests may still pass after a library upgrade while an API endpoint starts
-returning `500`. Relink runs both versions and reports that runtime regression.
+ReLink runs your **old** and **new** versions side by side, checks both builds, tests and API
+endpoints, and tells you exactly what changed.
 
-Relink is not a vulnerability scanner and does not merge code. It is built for dependency-upgrade
-pull requests from tools such as Dependabot, Renovate, Snyk or manual changes.
+It's not a vulnerability scanner, and it never merges code. It's a safety check for upgrade PRs
+from Dependabot, Renovate, Snyk or any manual dependency change.
 
-## What it does
+---
 
-- Compares a baseline ref (for example `origin/main`) with a candidate ref (for example `HEAD`).
-- Runs configured build, test and HTTP probes in isolated environments.
-- Supports JavaScript/TypeScript, Python and Java/Spring (Maven and Gradle).
-- Discovers projects, commands, runtime settings and probes automatically with `--discover` /
-  `--auto-config`.
-- Produces a clear decision, failure reason, developer guidance and reproducible evidence.
-- Can run as a CLI, GitHub Action or Maven plugin.
+## The answer you get
 
-## Install and run
+Every run ends with one clear result:
 
-### Try the demo (no Docker required)
+| Result | Meaning |
+| --- | --- |
+| ✅ **VERIFIED** | Old and new versions behaved the same on everything checked. |
+| ❌ **REGRESSION** | Something worked on the old version and broke on the new one. |
+| ⚠️ **INCONCLUSIVE** | Couldn't tell — for example, tests were already failing or flaky. |
+| 🚫 **UNVERIFIED** | Couldn't meaningfully check (missing setup, no probes, etc.). |
 
-Requires Bun 1.4+, Java 21+ and Maven 3.9+:
+**A passing test suite is not proof.** Relink checks actual runtime behaviour — so when your unit
+tests stay green but an endpoint starts returning `500`, it catches it.
+
+---
+
+## How it works
+
+1. **Compare** — takes a baseline ref (`origin/main`) and a candidate ref (`HEAD`).
+2. **Run** — builds, tests and starts both versions in isolated environments.
+3. **Probe** — calls your API endpoints and checks responses, assertions and timing.
+4. **Report** — gives a verdict, the exact reason, and reproducible evidence.
+
+Works with **JavaScript/TypeScript, Python and Java/Spring** (Maven and Gradle).
+Use it as a CLI, a GitHub Action, or a Maven plugin.
+
+---
+
+## Try it in one command
+
+Only Docker required:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work "$(docker build -q -f docker/demo.Dockerfile .)"
+```
+
+It runs a bundled example and writes a report. Expected result: `REGRESSION` — a Java library
+upgrade where tests pass but an endpoint breaks, then gets fixed.
+
+**Or run locally** (needs Bun 1.4+, Java 21+, Maven 3.9+):
 
 ```bash
 bun install
 bun run demo
 ```
 
-This runs the bundled Java SnakeYAML fixture and writes `relink-report.md`,
-`relink-summary.json` and `relink-evidence.json` in the current directory. Expected result:
-`REGRESSION` (`POST /api/invoices/export-yaml`: `200 → 500`, remediated `200`).
+---
 
-The local executor used by the demo is not sandboxed. Use Docker for real repositories.
-
-Or run the same demo with only Docker installed (no Bun, Java or Maven on the host):
-
-```bash
-docker run --rm -v "$PWD:/work" -w /work "$(docker build -q -f docker/demo.Dockerfile .)"
-```
-
-### Install the CLI
-
-From a checkout:
+## Install and use
 
 ```bash
 git clone https://github.com/Aparajith24/ReLink.git
@@ -60,23 +73,7 @@ bun link
 relink --help
 ```
 
-From a package tarball:
-
-```bash
-npm install -g ./relink-cli-*.tgz
-relink --help
-relink-docker   # build the sandbox images from the packaged Dockerfiles
-```
-
-### Build the Docker sandbox
-
-```bash
-bun run docker:build
-```
-
-### Run on a repository
-
-Auto-discover and verify:
+Run on your repository (auto-discovers project, commands and probes):
 
 ```bash
 relink --auto-config --repo /path/to/your/repo \
@@ -84,43 +81,21 @@ relink --auto-config --repo /path/to/your/repo \
   --fail-on-regression --fail-on-unverified
 ```
 
-Or write a config and run it:
-
-```bash
-relink --discover --repo /path/to/your/repo \
-  --base origin/main --candidate HEAD \
-  --config-out relink.config.json
-
-relink --config relink.config.json \
-  --fail-on-regression --fail-on-unverified
-```
-
-In CI, read the config from the base ref so a pull request cannot silently remove probes:
+In CI, read the config from the base branch so a PR can't quietly delete checks:
 
 ```bash
 relink --config relink.config.json --config-ref origin/main \
   --fail-on-regression --fail-on-unverified
 ```
 
-For noisy suites, enable the baseline self-check to classify flaky tests/probes as
-`INCONCLUSIVE` instead of making them look like upgrade regressions:
+For noisy test suites, add `--noise-baseline` to detect flaky checks and report them as
+`INCONCLUSIVE` instead of false regressions.
 
-```bash
-relink --config relink.config.json --noise-baseline \
-  --fail-on-regression --fail-on-unverified
-```
-
-If you want a quick candidate-only preflight before the full comparison:
-
-```bash
-relink --smoke --repo /path/to/your/repo \
-  --base origin/main --candidate HEAD
-```
+---
 
 ## Benchmark
 
-21 public application repositories with generic auto-configuration (Node/TypeScript, Python,
-Java/Spring; no repository-specific source edits):
+21 public application repositories, automatic configuration, no per-repo source edits:
 
 | Metric | Result |
 | --- | --- |
@@ -128,43 +103,38 @@ Java/Spring; no repository-specific source edits):
 | `VERIFIED` | 8 |
 | `INCONCLUSIVE` | 8 |
 | `BLOCKED` by discovery preflight | 5 |
-| `UNVERIFIED` / `TIMEOUT` | 0 |
 | Runtime-probe coverage achieved | 16 / 21 |
-| Same-commit false `REGRESSION` signals | 0 |
+| False `REGRESSION` signals (same commit) | 0 |
 | `VERIFIED` without runtime probes | 0 |
 
-Detailed benchmarks, controlled fixtures and validation results are in
-[docs/VALIDATION.md](docs/VALIDATION.md).
+More detail: [docs/VALIDATION.md](docs/VALIDATION.md).
+
+---
 
 ## Current limitations
 
-- The Docker executor is a local isolation boundary, not a production multi-tenant sandbox.
-  Host Git worktree operations and Java bytecode analysis helpers still run on the host.
-- `execution.network: "registry"` uses normal Docker bridge networking; it is not a registry
-  allowlist. The default is `network: "none"`.
-- Local mode (`--executor local`) is unsandboxed and is intended only for trusted repositories and
-  development machines.
-- Real-repository success depends on being able to configure/start the service and define useful
-  probes. Databases are auto-provisioned for PostgreSQL, MySQL/MariaDB, MongoDB and Redis, but
-  application-specific credentials, seed data and external services can still block verification.
-- Browser/React flows, React Native, Flutter and Electron are not supported.
-- Gradle dependency diffing is manifest-level only; there is no resolved graph or bytecode linkage.
-- Python has no automatic virtual environment creation or lockfile resolver.
-- Lockfile transitive dependency diffs are limited; deep FastAPI/Django model support and real
-  Spring Boot database/auth fixture orchestration are not complete.
-- Sharing a cache directory between baseline and candidate can be risky; use isolated caches for
-  untrusted or multi-tenant use.
+- Docker mode is a local isolation boundary, **not** a production multi-tenant sandbox.
+- Real-repo success depends on being able to start the app and define useful probes; some apps
+  still need manual database credentials, seed data or external services.
+- Browser/React Native/Flutter/Electron verification isn't supported yet.
+- Gradle analysis is manifest-level (no resolved graph or bytecode linkage).
+- Python has no automatic virtualenv or lockfile resolution yet.
+- `registry` network mode is normal Docker bridge networking, not an allowlist.
+- `--executor local` is unsandboxed — only for trusted repos and local dev.
+
+---
 
 ## Future work
 
-- Deeper real-world runtime coverage: framework-specific fixtures, database migrations/seeds,
-  auth and external-service configuration.
-- Browser and UI verification, plus additional ecosystems beyond Node/TypeScript, Python and
-  Java/Spring.
-- A GitHub App and vulnerability finding ingestion from Snyk, Dependabot, Renovate and OSV.
+- Deeper real-world runtime coverage: framework fixtures, migrations/seeds, auth and
+  external-service setup.
+- Browser/UI verification and more ecosystems.
+- GitHub App + vulnerability finding ingestion (Snyk, Dependabot, Renovate, OSV).
 - Optional AI remediation on top of deterministic verification, with human approval.
-- Stronger production sandbox isolation and per-run cache/network isolation.
-- Publish the npm package and cut a clean versioned release tag.
+- Stronger production sandbox isolation (per-run network and cache isolation).
+- Published npm package and stable releases.
+
+---
 
 ## Documentation
 
