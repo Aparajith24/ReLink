@@ -1055,7 +1055,7 @@ export class JavaUpgradeVerificationEngine {
 
   private springProbeRoutes(reachability: RouteReachability[]): DiscoveredRoute[] {
     return reachability
-      .filter((r) => r.status === "reached" && r.probe !== null)
+      .filter((r) => r.probe !== null)
       .map((r) => ({
         path: r.probe!.path,
         httpMethod: r.probe!.httpMethod,
@@ -1078,6 +1078,15 @@ export class JavaUpgradeVerificationEngine {
       merged.set(`${route.httpMethod} ${route.path}`, route);
     }
     for (const route of this.springProbeRoutes(reachability)) {
+      const key = `${route.httpMethod} ${route.path}`;
+      if (!merged.has(key)) merged.set(key, route);
+    }
+    // Probe safe parameterless GET routes even when the changed dependency has no
+    // application-code references (for example a test-scoped dependency upgrade).
+    // This still proves the application boots and basic routes respond.
+    for (const route of analysis.routes) {
+      if (route.httpMethod !== "GET") continue;
+      if (!route.path.startsWith("/") || /[:*{<]/.test(route.path)) continue;
       const key = `${route.httpMethod} ${route.path}`;
       if (!merged.has(key)) merged.set(key, route);
     }
