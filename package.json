@@ -7,13 +7,14 @@
   "scripts": {
     "verify": "bun run src/cli.ts",
     "demo": "bun run src/cli.ts --demo --executor local",
-    "test": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/history.test.ts test/pipeline.test.ts test/services.test.ts test/docker.test.ts test/discovery.test.ts test/smoke.test.ts test/ai-config.test.ts test/findings.test.ts test/github-app.test.ts test/integration.test.ts",
+    "webhook": "bun run src/webhook-server.ts",
+    "test": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/history.test.ts test/pipeline.test.ts test/services.test.ts test/docker.test.ts test/discovery.test.ts test/smoke.test.ts test/ai-config.test.ts test/findings.test.ts test/github-app.test.ts test/webhook-service.test.ts test/integration.test.ts",
     "relink": "bun run src/cli.ts",
-    "build:npm": "bun build src/cli.ts --target=node --format=esm --outfile=dist/cli.js && node scripts/postbuild-npm.mjs",
+    "build:npm": "bun build src/cli.ts --target=node --format=esm --outfile=dist/cli.js && bun build src/webhook-server.ts --target=node --format=esm --outfile=dist/webhook-server.js && node scripts/postbuild-npm.mjs",
     "prepack": "bun run build:npm",
     "docker:build": "node scripts/build-docker.mjs",
     "typecheck": "tsc --noEmit",
-    "test:unit": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/history.test.ts test/pipeline.test.ts test/services.test.ts test/discovery.test.ts test/smoke.test.ts test/ai-config.test.ts test/findings.test.ts test/github-app.test.ts",
+    "test:unit": "bun test test/config.test.ts test/policy.test.ts test/evidence.test.ts test/probes.test.ts test/history.test.ts test/pipeline.test.ts test/services.test.ts test/discovery.test.ts test/smoke.test.ts test/ai-config.test.ts test/findings.test.ts test/github-app.test.ts test/webhook-service.test.ts",
     "check": "bun run typecheck && bun run test"
   },
   "devDependencies": {
@@ -22,6 +23,7 @@
   },
   "bin": {
     "relink": "dist/cli.js",
+    "relink-webhook": "dist/webhook-server.js",
     "relink-docker": "scripts/build-docker.mjs"
   },
   "files": [
