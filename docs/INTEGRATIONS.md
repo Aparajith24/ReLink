@@ -93,7 +93,7 @@ relink --config relink.config.json --findings findings.json \
 Findings appear in `relink-evidence.json` under `findings`, in `relink-summary.json`, and in the
 report section "Vulnerability findings".
 
-## GitHub App webhook handling
+## GitHub App helpers and webhook verification
 
 Verify and normalize GitHub webhook payloads from the CLI:
 
@@ -122,8 +122,109 @@ The exported TypeScript helpers in `src/core/github-app.ts` include:
 - `GitHubRestClient` methods: `listDependabotAlerts`, `listPullRequestFiles`, `createCheckRun`,
   `updateCheckRun`, and `upsertPullRequestComment`
 
-A hosted service that receives webhooks, clones the repository, and triggers verification runs is
-not included yet; the webhook handling and API client layer are ready to build on.
+## Hosted GitHub App webhook service (`relink-webhook`)
+
+`relink-webhook` is a long-running HTTP service that receives GitHub App webhooks, verifies the
+HMAC signature, clones the pull request commits, runs ReLink verification, and reports the result
+as a GitHub check run and pull request comment. It is the automated, self-hosted counterpart to
+the composite Action.
+
+For each dependency-upgrade `pull_request` webhook (`opened`, `synchronize`, `reopened`,
+`ready_for_review`) it:
+
+1. Verifies `X-Hub-Signature-256` against the webhook secret before parsing JSON.
+2. Exchanges the GitHub App private key for an installation token (cached until near expiry), or
+   uses `GITHUB_TOKEN` when no App credentials are configured.
+3. Creates an in-progress `ReLink verification` check run on the pull request head commit.
+4. Clones the base and head commits into a per-job workspace (shallow fetch by SHA with ref
+   fallbacks), checks out the base commit, and removes the workspace after the job.
+5. Runs the ReLink CLI: if `relink.config.json` exists at the base commit it is loaded from that
+   commit (`--config-ref`), otherwise deterministic auto-configuration is used. The executor and
+   network mode are forced from service settings.
+6. Persists report, summary, evidence and command logs under `RELINK_ARTIFACTS_DIR`, posts or
+   updates a pull request comment containing the report, and completes the check run.
+
+Check run conclusions: `VERIFIED` -> `success`, `REGRESSION` -> `failure`, `INCONCLUSIVE` and
+`UNVERIFIED` -> `neutral`, job failure -> `failure`. The service never merges a pull request.
+
+### Run it
+
+```bash
+# Build the sandbox images once on the host (Docker daemon required).
+bun run docker:build
+
+export RELINK_WEBHOOK_SECRET="$(openssl rand -hex 32)"   # same value configured in GitHub
+export GITHUB_APP_ID=123456
+export GITHUB_APP_PRIVATE_KEY_PATH=/etc/relink/app.pem
+export RELINK_HOST=0.0.0.0
+export RELINK_PORT=3000
+
+bun run webhook
+# from the built package:
+# relink-webhook
+```
+
+Expose `POST /webhook` through a TLS-terminating reverse proxy and set the GitHub App webhook URL
+to `https://<host>/webhook`. `GET /healthz` returns queue counters and readiness; `GET /` lists
+the endpoints.
+
+GitHub App permissions: **Contents: read** (clone), **Checks: write** (check runs),
+**Pull requests: write** and **Issues: write** (pull request comments), **Metadata: read**.
+Subscribe to the **Pull request** event. Installation IDs come from each webhook payload.
+
+### Behavior and limits
+
+- By default only pull requests detected as dependency upgrades (Dependabot, Renovate, or
+  dependency bump heuristics) are verified; drafts and other actions are acknowledged and ignored.
+  Set `RELINK_VERIFY_ALL_PRS=1` to verify every pull request and `RELINK_VERIFY_DRAFTS=1` to
+  include drafts.
+- Duplicate deliveries for the same `repo#pr@headSha` while a job is queued or running return
+  `200` with `duplicate: true` and do not enqueue another run.
+- Jobs are bounded by `RELINK_MAX_CONCURRENCY` (default 1), `RELINK_MAX_QUEUE` (default 100) and
+  `RELINK_JOB_TIMEOUT_MS` (default 30 minutes). Timed-out child process groups are terminated.
+- `RELINK_EXECUTOR` defaults to `docker`; `RELINK_NETWORK` defaults to `registry` because package
+  installs normally need registry access. Set `RELINK_NETWORK=none` with a pre-warmed cache for
+  offline runs. `RELINK_EXECUTOR=local` is for local testing only and is not sandboxed.
+- Clone URLs must use `https://` on `RELINK_GIT_HOST` (default `github.com`); credentials in
+  clone URLs are rejected and tokens are passed to `git` through an ephemeral environment header,
+  not written to the URL or disk. `RELINK_ALLOW_LOCAL_CLONES=1` permits `file://` clones for local
+  testing only.
+- The verification child process receives only a minimal environment (`PATH`, `HOME`, `TMPDIR`,
+  `LANG`, Docker client variables) plus names listed in `RELINK_CHILD_ENV_ALLOWLIST`
+  (comma-separated, for project secrets referenced by `relink.config.json`). GitHub App
+  credentials and the webhook secret are never forwarded to project commands.
+- `dependabot_alert` webhooks are acknowledged but not verified because they carry no pull
+  request refs.
+- Artifacts are kept per job under `RELINK_ARTIFACTS_DIR`; cloned workspaces are deleted after
+  each job. The service has no database, artifact UI or multi-tenant sandboxing. See
+  `docs/SECURITY.md`.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `RELINK_WEBHOOK_SECRET` (or `GITHUB_WEBHOOK_SECRET`) | required | HMAC secret configured on the GitHub webhook |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` or `GITHUB_APP_PRIVATE_KEY_PATH` | none | GitHub App credentials for installation tokens |
+| `GITHUB_APP_INSTALLATION_ID` | none | Optional fallback installation ID for CLI commands; webhooks carry their own |
+| `GITHUB_TOKEN` / `GH_TOKEN` | none | Static token fallback and CLI credential used when App credentials are absent |
+| `RELINK_HOST` (or `HOST`) | `127.0.0.1` | Bind address (`0.0.0.0` in containers) |
+| `RELINK_PORT` (or `PORT`) | `3000` | Bind port |
+| `RELINK_WORK_DIR` | `<tmpdir>/relink-webhook` | Base directory for per-job workspaces |
+| `RELINK_ARTIFACTS_DIR` | `<workDir>/artifacts` | Persistent report/summary/evidence/log storage |
+| `RELINK_EXECUTOR` | `docker` | `docker` or `local` (local is unsandboxed, dev only) |
+| `RELINK_NETWORK` | `registry` | `registry` or `none` passed to the CLI |
+| `RELINK_MAX_CONCURRENCY` | `1` | Maximum parallel verification jobs |
+| `RELINK_MAX_QUEUE` | `100` | Maximum queued jobs before `503` |
+| `RELINK_JOB_TIMEOUT_MS` | `1800000` | Per-job timeout in milliseconds |
+| `RELINK_VERIFY_ALL_PRS` | `false` | Verify non-dependency pull requests too |
+| `RELINK_VERIFY_DRAFTS` | `false` | Verify draft pull requests |
+| `RELINK_CHECK_NAME` | `ReLink verification` | Check run name |
+| `RELINK_GITHUB_API_BASE` | `https://api.github.com` | GitHub API base URL (GitHub Enterprise Server) |
+| `RELINK_GIT_HOST` | `github.com` | Allowed clone URL host |
+| `RELINK_ALLOW_LOCAL_CLONES` | `false` | Permit `file://` clone URLs (tests only) |
+| `RELINK_MAX_BODY_BYTES` | `10485760` | Maximum webhook body size |
+| `RELINK_CHILD_ENV_ALLOWLIST` | empty | Comma-separated environment variable names forwarded to verification |
+| `RELINK_CLI_ENTRY` | auto-detected | Path to the CLI script (`dist/cli.js` or `src/cli.ts`) |
 
 ## npm packaging
 

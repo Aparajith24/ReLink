@@ -19,6 +19,31 @@
 
 `--executor local` / `execution.mode: "local"` runs project scripts directly on the host with an allowlisted environment. It is an explicit dev-only opt-in and is not sandboxed. Use it only with trusted repositories/dev machines.
 
+## GitHub App webhook service
+
+- The `relink-webhook` service holds the GitHub App private key, webhook secret and host Docker
+  daemon access. Run it on a dedicated, trusted host or container behind a TLS-terminating reverse
+  proxy; do not expose it directly to the internet without TLS.
+- Webhook requests are limited by body size and must pass an HMAC-SHA256 signature check over
+  the raw request body before JSON parsing or event handling.
+- Clone URLs from signed payloads must use `https://` on the configured `RELINK_GIT_HOST`
+  (`github.com` by default); credentials in URLs are rejected. Tokens are passed to `git` through
+  an ephemeral environment header, not embedded in the URL or written to disk. Local `file://`
+  clones require an explicit test-only opt-in (`RELINK_ALLOW_LOCAL_CLONES=1`).
+- The verification child process receives a minimal environment (`PATH`, `HOME`, `TMPDIR`,
+  `LANG`, Docker client variables) plus explicit `RELINK_CHILD_ENV_ALLOWLIST` names. App
+  credentials and the webhook secret are never forwarded, and error messages redact known secret
+  values and tokens.
+- Verification defaults to the Docker executor with `execution.network: "registry"` (normal
+  bridge networking, not a registry allowlist). Use `RELINK_NETWORK=none` with a pre-warmed cache
+  for offline runs. `RELINK_EXECUTOR=local` is unsandboxed and intended only for local testing.
+- Per-job cloned workspaces are removed on success, failure and timeout; artifacts (report,
+  summary, evidence, command logs) remain under `RELINK_ARTIFACTS_DIR` and must be treated as
+  customer data. There is no artifact retention cleanup or access control yet.
+- The service is single-host operation with a simple in-memory queue. It is not a multi-tenant
+  sandbox, has no per-repository secret store, and does not verify `dependabot_alert` events.
+  Host-level container cleanup, per-run networks and cache isolation remain open hardening work.
+
 ## Known security boundaries and limitations
 
 - `execution.network: "registry"` uses a normal Docker bridge (internet access); use a pre-warmed cache or allowlisting proxy for offline/locked-down builds.

@@ -8,6 +8,7 @@ Relink is a TypeScript CLI with a language-neutral verification core and per-eco
 - `src/core/` - configuration validation, framework profiles, run lifecycle, Git worktrees, local and Docker execution, runtime lifecycle, per-ref data lifecycle discovery/execution, external dependency inventory, auth fixture execution, probes, policy, failure classification, evidence, reports, redaction, historical context and AI configuration planning.
 - `src/core/findings.ts` - normalized vulnerability finding ingestion for OSV, Snyk, Dependabot alerts, and Renovate PRs/update records.
 - `src/core/github-app.ts` - GitHub App JWT creation, installation token exchange, webhook HMAC verification and event normalization, plus REST helpers for Dependabot alerts, check runs, and PR comments.
+- `src/core/webhook-service.ts` and `src/webhook-server.ts` - self-hosted GitHub App webhook service: HTTP endpoints (`POST /webhook`, `GET /healthz`), HMAC-verified event intake, pull request job queue, base/head commit clone, CLI invocation, artifact persistence, and check run/PR comment reporting.
 - `src/adapters/` - Node/TypeScript, Python, Java Maven/Spring and Java Gradle adapters.
 - `src/verification-engine.ts` and Java/Spring helpers - deep Maven/Spring analysis (bytecode/JAR linkage, bytecode indexing, Spring route graph, JaCoCo coverage, test-derived probes, generated JUnit probes).
 - `docker/` - sandbox images for Node 22, Python 3.9/3.12/3.14 and JDK 21/Maven/Gradle, plus local database bootstrap helpers.
@@ -26,6 +27,17 @@ Relink is a TypeScript CLI with a language-neutral verification core and per-eco
 5. For service projects, run the staged runtime lifecycle: prepare dependencies → migrate/seed (`runtime.data`, per-ref) → start → readiness → probes → logs → stop → cleanup.
 6. Compare baseline and candidate checks and classify failures.
 7. Write reports, summary JSON, evidence JSON, behavior graph and hashed command logs.
+
+## GitHub App webhook flow
+
+`relink-webhook` runs the same CLI per pull request job:
+
+1. Receive `POST /webhook`, enforce a body-size limit and verify `X-Hub-Signature-256` before parsing JSON.
+2. Accept dependency-upgrade `pull_request` actions (`opened`, `synchronize`, `reopened`, `ready_for_review`); dedupe by `repo#pr@headSha` while queued/running.
+3. Resolve an installation token (cached) or static token, create an in-progress check run.
+4. Clone base/head commits into a per-job workspace (shallow fetch by SHA with ref fallback) and check out the base commit.
+5. Run the CLI in the sandbox executor: config comes from `relink.config.json` at the base commit when present, otherwise deterministic auto-config; outputs/artifacts are isolated per job.
+6. Persist artifacts, upsert a PR comment containing the report, and complete the check run (`VERIFIED` success, `REGRESSION` failure, other decisions neutral, job errors failure); delete the cloned workspace.
 
 ## Result semantics
 

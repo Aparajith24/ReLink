@@ -52,8 +52,9 @@ The engine is deterministic and language-neutral at the core. Per-ecosystem adap
 discovery, dependency diffs, build and test execution, service startup, and probe derivation for
 JavaScript/TypeScript, Python, and Java/Spring.
 
-It runs as a CLI, a GitHub Action, or a Maven plugin, and can execute untrusted project code in a
-Docker sandbox with limits, a read-only root filesystem, and no network by default.
+It runs as a CLI, a GitHub Action, a Maven plugin, or the `relink-webhook` GitHub App service, and
+can execute untrusted project code in a Docker sandbox with limits, a read-only root filesystem,
+and no network by default.
 
 ## What it solves
 
@@ -84,10 +85,10 @@ comments.
 
 ## What the tests show
 
-Automated suite: 143+ passing tests across 14 test files covering configuration validation,
-classification, evidence, probes, discovery, sandbox setup, adapters, finding ingestion, and
-GitHub App helpers. Some Docker integration tests skip automatically when the Docker daemon is
-unavailable.
+Automated suite: 153 passing tests across 15 test files covering configuration validation,
+classification, evidence, probes, discovery, sandbox setup, adapters, finding ingestion, GitHub
+App helpers, and the webhook service. Some Docker integration tests skip automatically when the
+Docker daemon is unavailable.
 
 Public repository benchmark: 21 real application repositories across Node/TypeScript, Python, and
 Java/Spring with generic auto-configuration and no repository-specific source edits:
@@ -184,6 +185,20 @@ relink --config relink.config.json --config-ref origin/main \
 For noisy suites, add `--noise-baseline` to detect flaky tests or probes and report them as
 `INCONCLUSIVE` instead of false regressions.
 
+### Run as a GitHub App webhook service
+
+`relink-webhook` receives GitHub App webhooks, clones the pull request commits, runs verification
+in the sandbox, and posts a check run and pull request comment automatically:
+
+```bash
+bun run docker:build   # once, builds the sandbox images
+RELINK_WEBHOOK_SECRET=... GITHUB_APP_ID=... GITHUB_APP_PRIVATE_KEY_PATH=/path/app.pem \
+  RELINK_HOST=0.0.0.0 RELINK_PORT=3000 bun run webhook
+```
+
+Point the GitHub App webhook URL at `https://<host>/webhook`. See
+[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for permissions, environment variables and limits.
+
 ### Ingest vulnerability findings
 
 ```bash
@@ -258,7 +273,8 @@ plan with refs, SHAs, dependency-upgrade detection, or parsed advisories.
 
 ## Future work
 
-- Hosted GitHub App webhook service that clones repositories and runs verification automatically.
+- Managed cloud hosting and multi-tenant deployment of the webhook service, including
+  per-repository secret storage.
 - Deeper real-world runtime coverage: framework fixtures, migration and seed handling, auth and
   external-service configuration.
 - Browser and UI verification, plus ecosystems beyond Node/TypeScript, Python, and Java/Spring.
